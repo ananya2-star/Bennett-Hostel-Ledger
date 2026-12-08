@@ -1,0 +1,6 @@
+{
+  "name": "Personal Ledger",
+  "description": "A friendly, multi-profile expense and income ledger for students, professionals, households, and small businesses with multi-account online tracking and CSV tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

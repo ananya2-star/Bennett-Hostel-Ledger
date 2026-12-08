@@ -1,0 +1,236 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and ledger preferences stored privately per user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name from Google Sign-In.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "User email address from Google Sign-In.",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "theme": {
+          "type": "string",
+          "description": "Saved color theme preference.",
+          "enum": ["light", "dark"]
+        },
+        "deviceAlertsEnabled": {
+          "type": "boolean",
+          "description": "Whether browser budget notifications are enabled."
+        },
+        "lastSelectedMonth": {
+          "type": "string",
+          "description": "Last viewed ledger month in YYYY-MM format.",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^\\d{4}-(0[1-9]|1[0-2])$"
+        },
+        "ledgerProfile": {
+          "type": "string",
+          "description": "Selected ledger profile mode tailored to the user's lifestyle or work.",
+          "enum": ["student", "professional", "household", "business"]
+        },
+        "usesMultipleOnlineAccounts": {
+          "type": "boolean",
+          "description": "Whether the user tracks transactions across more than one online account."
+        },
+        "onlineAccounts": {
+          "type": "array",
+          "description": "List of up to 10 online account labels configured by the user."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "Expense": {
+      "title": "Expense",
+      "description": "A daily financial transaction (expense or income) recorded in Personal Ledger.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "description": "Transaction direction: money spent or money received.",
+          "enum": ["expense", "income"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment method used for the transaction.",
+          "enum": ["Cash", "Online"]
+        },
+        "onlineAccount": {
+          "type": "string",
+          "description": "Optional online account label when paymentMethod is Online.",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "date": {
+          "type": "string",
+          "description": "Transaction date in ISO YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$"
+        },
+        "monthKey": {
+          "type": "string",
+          "description": "Derived YYYY-MM month key matching the transaction date.",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^\\d{4}-(0[1-9]|1[0-2])$"
+        },
+        "category": {
+          "type": "string",
+          "description": "Expense or income category.",
+          "enum": [
+            "Food",
+            "Groceries",
+            "Housing & Rent",
+            "Hostel",
+            "Utilities & Bills",
+            "Shopping",
+            "Books & Stationery",
+            "Books",
+            "Education & Learning",
+            "Travel & Transport",
+            "Personal Care",
+            "Entertainment",
+            "Essentials / Basics",
+            "Medical",
+            "Subscriptions",
+            "Business & Operations",
+            "Tax & Insurance",
+            "Investing",
+            "Others",
+            "Salary",
+            "Business Revenue",
+            "Freelance & Consulting",
+            "Pocket Money",
+            "Allowance",
+            "Scholarship",
+            "Part-time Income",
+            "Rental & Dividends",
+            "Family Contribution",
+            "Refunds",
+            "Other Income"
+          ]
+        },
+        "customCategory": {
+          "type": "string",
+          "description": "Optional custom label when Others or Other Income is selected.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "amount": {
+          "type": "number",
+          "description": "Transaction amount in Indian Rupees (INR)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when transaction was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when transaction was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "type",
+        "paymentMethod",
+        "date",
+        "monthKey",
+        "category",
+        "amount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MonthlyBudget": {
+      "title": "MonthlyBudget",
+      "description": "Optional monthly spending budget and alert threshold configured by the user for a specific month.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "monthKey": {
+          "type": "string",
+          "description": "Budget month in YYYY-MM format.",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^\\d{4}-(0[1-9]|1[0-2])$"
+        },
+        "amount": {
+          "type": "number",
+          "description": "Monthly budget cap in Indian Rupees (INR)."
+        },
+        "alertThresholdPct": {
+          "type": "number",
+          "description": "Optional percentage threshold (50-100) at which a budget alert is triggered."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when budget was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when budget was last updated."
+        }
+      },
+      "required": ["userId", "monthKey", "amount", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and preferences document."
+    },
+    "/users/{userId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/Expense" },
+      "description": "User-owned financial transactions (expenses and income) scoped under their user document."
+    },
+    "/users/{userId}/budgets/{budgetId}": {
+      "schema": { "$ref": "#/entities/MonthlyBudget" },
+      "description": "User-owned monthly budget documents keyed by YYYY-MM."
+    }
+  }
+}

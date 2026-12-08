@@ -1,0 +1,378 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny all unmatched paths by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core identity & validation primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidDateString(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$');
+    }
+
+    function isValidMonthKey(m) {
+      return m is string && m.size() == 7 && m.matches('^\\d{4}-(0[1-9]|1[0-2])$');
+    }
+
+    function isValidTransactionType(txType) {
+      return txType is string && txType in ['expense', 'income'];
+    }
+
+    function isValidPaymentMethod(method) {
+      return method is string && method in ['Cash', 'Online'];
+    }
+
+    function isValidExpenseCategory(cat) {
+      return cat is string && cat in [
+        'Food',
+        'Groceries',
+        'Housing & Rent',
+        'Hostel',
+        'Utilities & Bills',
+        'Shopping',
+        'Books & Stationery',
+        'Books',
+        'Education & Learning',
+        'Travel & Transport',
+        'Personal Care',
+        'Entertainment',
+        'Essentials / Basics',
+        'Medical',
+        'Subscriptions',
+        'Business & Operations',
+        'Tax & Insurance',
+        'Investing',
+        'Others'
+      ];
+    }
+
+    function isValidIncomeCategory(cat) {
+      return cat is string && cat in [
+        'Salary',
+        'Business Revenue',
+        'Freelance & Consulting',
+        'Pocket Money',
+        'Allowance',
+        'Scholarship',
+        'Part-time Income',
+        'Rental & Dividends',
+        'Family Contribution',
+        'Refunds',
+        'Other Income'
+      ];
+    }
+
+    function isValidCategoryForType(txType, cat) {
+      return (txType == 'expense' && isValidExpenseCategory(cat))
+        || (txType == 'income' && isValidIncomeCategory(cat));
+    }
+
+    function isValidCustomCategory(data) {
+      return !('customCategory' in data)
+        || (
+          data.customCategory is string
+          && data.customCategory.size() >= 1
+          && data.customCategory.size() <= 40
+          && data.category in ['Others', 'Other Income']
+        );
+    }
+
+    function isValidAlertThreshold(data) {
+      return !('alertThresholdPct' in data)
+        || (
+          (data.alertThresholdPct is int || data.alertThresholdPct is float)
+          && data.alertThresholdPct >= 50
+          && data.alertThresholdPct <= 100
+        );
+    }
+
+    function isValidUserTheme(data) {
+      return !('theme' in data)
+        || (data.theme is string && data.theme in ['light', 'dark']);
+    }
+
+    function isValidDeviceAlertsFlag(data) {
+      return !('deviceAlertsEnabled' in data)
+        || data.deviceAlertsEnabled is bool;
+    }
+
+    function isValidLastSelectedMonth(data) {
+      return !('lastSelectedMonth' in data)
+        || isValidMonthKey(data.lastSelectedMonth);
+    }
+
+    function isValidLedgerProfile(data) {
+      return !('ledgerProfile' in data)
+        || (data.ledgerProfile is string && data.ledgerProfile in ['student', 'professional', 'household', 'business']);
+    }
+
+    function isValidUsesMultipleOnlineAccounts(data) {
+      return !('usesMultipleOnlineAccounts' in data)
+        || data.usesMultipleOnlineAccounts is bool;
+    }
+
+    function isValidOnlineAccounts(data) {
+      return !('onlineAccounts' in data)
+        || (
+          data.onlineAccounts is list
+          && data.onlineAccounts.size() <= 10
+          && (
+            data.onlineAccounts.size() == 0
+            || (
+              data.onlineAccounts[0] is string
+              && data.onlineAccounts[0].size() >= 1
+              && data.onlineAccounts[0].size() <= 30
+            )
+          )
+        );
+    }
+
+    function isValidOnlineAccountField(data) {
+      return !('onlineAccount' in data)
+        || (
+          data.onlineAccount is string
+          && data.onlineAccount.size() >= 1
+          && data.onlineAccount.size() <= 30
+          && data.paymentMethod == 'Online'
+        );
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'theme',
+          'deviceAlertsEnabled',
+          'lastSelectedMonth',
+          'ledgerProfile',
+          'usesMultipleOnlineAccounts',
+          'onlineAccounts',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && isValidUserTheme(data)
+        && isValidDeviceAlertsFlag(data)
+        && isValidLastSelectedMonth(data)
+        && isValidLedgerProfile(data)
+        && isValidUsesMultipleOnlineAccounts(data)
+        && isValidOnlineAccounts(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTransaction(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'type',
+          'paymentMethod',
+          'date',
+          'monthKey',
+          'category',
+          'amount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'type',
+          'paymentMethod',
+          'onlineAccount',
+          'date',
+          'monthKey',
+          'category',
+          'customCategory',
+          'amount',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidTransactionType(data.type)
+        && isValidPaymentMethod(data.paymentMethod)
+        && isValidOnlineAccountField(data)
+        && isValidDateString(data.date)
+        && isValidMonthKey(data.monthKey)
+        && data.date[0:7] == data.monthKey
+        && isValidCategoryForType(data.type, data.category)
+        && isValidCustomCategory(data)
+        && (data.amount is int || data.amount is float)
+        && data.amount > 0
+        && data.amount <= 10000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMonthlyBudget(data, userId, budgetId) {
+      return data.keys().hasAll(['userId', 'monthKey', 'amount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'monthKey', 'amount', 'alertThresholdPct', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidMonthKey(data.monthKey)
+        && data.monthKey == budgetId
+        && (data.amount is int || data.amount is float)
+        && data.amount >= 0
+        && data.amount <= 10000000
+        && isValidAlertThreshold(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Private student profile (PII isolated strictly to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'theme',
+          'deviceAlertsEnabled',
+          'lastSelectedMonth',
+          'ledgerProfile',
+          'usesMultipleOnlineAccounts',
+          'onlineAccounts',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerified() && isValidId(userId) && isOwner(userId);
+
+      // User transaction subcollection (expenses and income)
+      match /expenses/{expenseId} {
+        allow get: if isValidId(userId)
+          && isValidId(expenseId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(expenseId)
+          && isOwner(userId)
+          && isValidTransaction(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(expenseId)
+          && isOwner(userId)
+          && isValidTransaction(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'type',
+            'paymentMethod',
+            'onlineAccount',
+            'date',
+            'monthKey',
+            'category',
+            'customCategory',
+            'amount',
+            'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(expenseId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // Student monthly budget subcollection
+      match /budgets/{budgetId} {
+        allow get: if isValidId(userId)
+          && isValidMonthKey(budgetId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidMonthKey(budgetId)
+          && isOwner(userId)
+          && isValidMonthlyBudget(incoming(), userId, budgetId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidMonthKey(budgetId)
+          && isOwner(userId)
+          && isValidMonthlyBudget(incoming(), userId, budgetId)
+          && incoming().userId == existing().userId
+          && incoming().monthKey == existing().monthKey
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'alertThresholdPct', 'updatedAt'])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidMonthKey(budgetId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+    }
+  }
+}
