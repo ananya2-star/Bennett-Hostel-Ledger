@@ -40,57 +40,130 @@ service cloud.firestore {
       return m is string && m.size() == 7 && m.matches('^\\d{4}-(0[1-9]|1[0-2])$');
     }
 
+    function isValidBudgetId(id) {
+      return isValidMonthKey(id)
+        || (id is string && id.size() <= 30 && id.matches('^\\d{4}-(0[1-9]|1[0-2])__(student|professional|household|business)$'));
+    }
+
     function isValidTransactionType(txType) {
       return txType is string && txType in ['expense', 'income'];
     }
 
     function isValidPaymentMethod(method) {
-      return method is string && method in ['Cash', 'Online'];
+      return method is string && method in ['Cash', 'Online', 'Contri'];
     }
 
-    function isValidExpenseCategory(cat) {
-      return cat is string && cat in [
-        'Food',
-        'Groceries',
-        'Housing & Rent',
-        'Hostel',
-        'Utilities & Bills',
-        'Shopping',
-        'Books & Stationery',
-        'Books',
-        'Education & Learning',
-        'Travel & Transport',
-        'Personal Care',
-        'Entertainment',
-        'Essentials / Basics',
-        'Medical',
-        'Subscriptions',
-        'Business & Operations',
-        'Tax & Insurance',
-        'Investing',
-        'Others'
-      ];
-    }
-
-    function isValidIncomeCategory(cat) {
-      return cat is string && cat in [
-        'Salary',
-        'Business Revenue',
-        'Freelance & Consulting',
-        'Pocket Money',
-        'Allowance',
-        'Scholarship',
-        'Part-time Income',
-        'Rental & Dividends',
-        'Family Contribution',
-        'Refunds',
-        'Other Income'
-      ];
+    function isValidProfileValue(profile) {
+      return profile is string && profile in ['student', 'professional', 'household', 'business'];
     }
 
     function isValidCategoryForType(txType, cat) {
-      return (txType == 'expense' && isValidExpenseCategory(cat))
-        || (txType == 'income' && isValidIncomeCategory(cat));
+      return isValidTransactionType(txType)
+        && cat is string
+        && cat.size() >= 1
+        && cat.size() <= 40;
+    }
+
+    function isValidEntryKindField(data) {
+      return !('entryKind' in data)
+        || (
+          data.entryKind is string
+          && data.entryKind in [
+            'standard',
+            'contri_they_paid',
+            'contri_i_paid',
+            'settlement_paid',
+            'settlement_received',
+            'account_transfer'
+          ]
+        );
+    }
+
+    function isValidSettlementAccountField(data) {
+      return !('settlementAccount' in data)
+        || (
+          data.settlementAccount is string
+          && data.settlementAccount.size() >= 1
+          && data.settlementAccount.size() <= 40
+        );
+    }
+
+    function isValidContriConsistency(data) {
+      return (
+        data.paymentMethod != 'Contri'
+        || (
+          ('entryKind' in data)
+          && data.entryKind == 'contri_they_paid'
+          && ('settlementAccount' in data)
+        )
+      ) && (
+        !('entryKind' in data)
+        || !(data.entryKind in ['contri_they_paid', 'contri_i_paid', 'settlement_paid', 'settlement_received'])
+        || ('settlementAccount' in data)
+      ) && (
+        !('entryKind' in data)
+        || !(data.entryKind in ['contri_i_paid', 'settlement_paid', 'settlement_received'])
+        || data.paymentMethod in ['Cash', 'Online']
+      );
+    }
+
+    function isValidTransferFields(data) {
+      return (
+        (('entryKind' in data) && data.entryKind == 'account_transfer')
+        ? (
+          !('settlementAccount' in data)
+          && data.type == 'expense'
+          && data.paymentMethod in ['Cash', 'Online']
+          && ('transferFromMethod' in data)
+          && data.transferFromMethod in ['Cash', 'Online']
+          && data.transferFromMethod == data.paymentMethod
+          && ('transferToMethod' in data)
+          && data.transferToMethod in ['Cash', 'Online']
+          && (
+            !('transferFromAccount' in data)
+            || (
+              data.transferFromMethod == 'Online'
+              && data.transferFromAccount is string
+              && data.transferFromAccount.size() >= 1
+              && data.transferFromAccount.size() <= 30
+            )
+          )
+          && (
+            !('transferToAccount' in data)
+            || (
+              data.transferToMethod == 'Online'
+              && data.transferToAccount is string
+              && data.transferToAccount.size() >= 1
+              && data.transferToAccount.size() <= 30
+            )
+          )
+        )
+        : (
+          !('transferFromMethod' in data)
+          && !('transferFromAccount' in data)
+          && !('transferToMethod' in data)
+          && !('transferToAccount' in data)
+        )
+      );
+    }
+
+    function isValidCutFields(data) {
+      return (
+        !('cutOffsetAmount' in data)
+        || (
+          (data.cutOffsetAmount is int || data.cutOffsetAmount is float)
+          && data.cutOffsetAmount > 0
+          && data.cutOffsetAmount <= data.amount
+          && data.cutOffsetAmount <= 10000000
+          && (!('entryKind' in data) || data.entryKind == 'standard')
+        )
+      ) && (
+        !('cutGroupId' in data)
+        || (
+          isValidId(data.cutGroupId)
+          && ('cutOffsetAmount' in data)
+        )
+      );
     }
 
     function isValidCustomCategory(data) {
@@ -100,6 +173,15 @@ service cloud.firestore {
           && data.customCategory.size() >= 1
           && data.customCategory.size() <= 40
           && data.category in ['Others', 'Other Income']
+        );
+    }
+
+    function isValidVendorField(data) {
+      return !('vendor' in data)
+        || (
+          data.vendor is string
+          && data.vendor.size() >= 1
+          && data.vendor.size() <= 40
         );
     }
 
@@ -129,7 +211,7 @@ service cloud.firestore {
 
     function isValidLedgerProfile(data) {
       return !('ledgerProfile' in data)
-        || (data.ledgerProfile is string && data.ledgerProfile in ['student', 'professional', 'household', 'business']);
+        || isValidProfileValue(data.ledgerProfile);
     }
 
     function isValidUsesMultipleOnlineAccounts(data) {
@@ -153,6 +235,57 @@ service cloud.firestore {
         );
     }
 
+    function isValidOnlineAccountMinBalances(data) {
+      return !('onlineAccountMinBalances' in data)
+        || (
+          data.onlineAccountMinBalances is map
+          && data.onlineAccountMinBalances.size() <= 11
+          && (
+            data.onlineAccountMinBalances.size() == 0
+            || (
+              data.onlineAccountMinBalances.keys()[0] is string
+              && data.onlineAccountMinBalances.keys()[0].size() >= 1
+              && data.onlineAccountMinBalances.keys()[0].size() <= 30
+              && (
+                data.onlineAccountMinBalances.values()[0] is int
+                || data.onlineAccountMinBalances.values()[0] is float
+              )
+              && data.onlineAccountMinBalances.values()[0] >= 0
+              && data.onlineAccountMinBalances.values()[0] <= 10000000
+            )
+          )
+        );
+    }
+
+    function isValidSettlementAccounts(data) {
+      return !('settlementAccounts' in data)
+        || (
+          data.settlementAccounts is list
+          && data.settlementAccounts.size() <= 20
+          && (
+            data.settlementAccounts.size() == 0
+            || (
+              data.settlementAccounts[0] is string
+              && data.settlementAccounts[0].size() >= 1
+              && data.settlementAccounts[0].size() <= 40
+            )
+          )
+        );
+    }
+
+    function isValidCategoryStringList(listVal) {
+      return listVal is list
+        && listVal.size() <= 30
+        && (
+          listVal.size() == 0
+          || (
+            listVal[0] is string
+            && listVal[0].size() >= 1
+            && listVal[0].size() <= 40
+          )
+        );
+    }
+
     function isValidOnlineAccountField(data) {
       return !('onlineAccount' in data)
         || (
@@ -161,6 +294,29 @@ service cloud.firestore {
           && data.onlineAccount.size() <= 30
           && data.paymentMethod == 'Online'
         );
+    }
+
+    function isValidRecurringIdField(data) {
+      return !('recurringId' in data)
+        || isValidId(data.recurringId);
+    }
+
+    function isValidScheduleTiming(data) {
+      return (
+        data.frequency == 'monthly'
+        && ('dayOfMonth' in data)
+        && data.dayOfMonth is int
+        && data.dayOfMonth >= 1
+        && data.dayOfMonth <= 31
+        && !('dayOfWeek' in data)
+      ) || (
+        data.frequency == 'weekly'
+        && ('dayOfWeek' in data)
+        && data.dayOfWeek is int
+        && data.dayOfWeek >= 0
+        && data.dayOfWeek <= 6
+        && !('dayOfMonth' in data)
+      );
     }
 
     function isValidUserProfile(data, userId) {
@@ -175,6 +331,8 @@ service cloud.firestore {
           'ledgerProfile',
           'usesMultipleOnlineAccounts',
           'onlineAccounts',
+          'onlineAccountMinBalances',
+          'settlementAccounts',
           'createdAt',
           'updatedAt'
         ])
@@ -193,6 +351,8 @@ service cloud.firestore {
         && isValidLedgerProfile(data)
         && isValidUsesMultipleOnlineAccounts(data)
         && isValidOnlineAccounts(data)
+        && isValidOnlineAccountMinBalances(data)
+        && isValidSettlementAccounts(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -211,43 +371,66 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'userId',
+          'ledgerProfile',
+          'recurringId',
           'type',
+          'entryKind',
+          'settlementAccount',
           'paymentMethod',
           'onlineAccount',
+          'transferFromMethod',
+          'transferFromAccount',
+          'transferToMethod',
+          'transferToAccount',
           'date',
           'monthKey',
           'category',
           'customCategory',
+          'vendor',
           'amount',
+          'cutOffsetAmount',
+          'cutGroupId',
           'createdAt',
           'updatedAt'
         ])
         && isValidId(data.userId)
         && data.userId == userId
         && data.userId == request.auth.uid
+        && isValidLedgerProfile(data)
+        && isValidRecurringIdField(data)
         && isValidTransactionType(data.type)
+        && isValidEntryKindField(data)
+        && isValidSettlementAccountField(data)
         && isValidPaymentMethod(data.paymentMethod)
+        && isValidContriConsistency(data)
+        && isValidTransferFields(data)
         && isValidOnlineAccountField(data)
         && isValidDateString(data.date)
         && isValidMonthKey(data.monthKey)
         && data.date[0:7] == data.monthKey
         && isValidCategoryForType(data.type, data.category)
         && isValidCustomCategory(data)
+        && isValidVendorField(data)
         && (data.amount is int || data.amount is float)
         && data.amount > 0
         && data.amount <= 10000000
+        && isValidCutFields(data)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
     function isValidMonthlyBudget(data, userId, budgetId) {
       return data.keys().hasAll(['userId', 'monthKey', 'amount', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'monthKey', 'amount', 'alertThresholdPct', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'monthKey', 'ledgerProfile', 'amount', 'alertThresholdPct', 'createdAt', 'updatedAt'])
         && isValidId(data.userId)
         && data.userId == userId
         && data.userId == request.auth.uid
         && isValidMonthKey(data.monthKey)
-        && data.monthKey == budgetId
+        && isValidLedgerProfile(data)
+        && (
+          (!('ledgerProfile' in data) && budgetId == data.monthKey)
+          || (('ledgerProfile' in data) && budgetId == (data.monthKey + '__' + data.ledgerProfile))
+        )
         && (data.amount is int || data.amount is float)
         && data.amount >= 0
         && data.amount <= 10000000
@@ -256,7 +439,146 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    // Private student profile (PII isolated strictly to owner)
+    function isValidRecurringTransaction(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'ledgerProfile',
+          'title',
+          'type',
+          'paymentMethod',
+          'category',
+          'amount',
+          'frequency',
+          'startDate',
+          'nextRunDate',
+          'active',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'ledgerProfile',
+          'title',
+          'type',
+          'paymentMethod',
+          'onlineAccount',
+          'category',
+          'customCategory',
+          'vendor',
+          'amount',
+          'frequency',
+          'dayOfMonth',
+          'dayOfWeek',
+          'startDate',
+          'nextRunDate',
+          'lastRunDate',
+          'active',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidProfileValue(data.ledgerProfile)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 40
+        && isValidTransactionType(data.type)
+        && isValidPaymentMethod(data.paymentMethod)
+        && isValidOnlineAccountField(data)
+        && isValidCategoryForType(data.type, data.category)
+        && isValidCustomCategory(data)
+        && isValidVendorField(data)
+        && (data.amount is int || data.amount is float)
+        && data.amount > 0
+        && data.amount <= 10000000
+        && data.frequency is string
+        && data.frequency in ['weekly', 'monthly']
+        && isValidScheduleTiming(data)
+        && isValidDateString(data.startDate)
+        && isValidDateString(data.nextRunDate)
+        && (!('lastRunDate' in data) || isValidDateString(data.lastRunDate))
+        && data.active is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategoryRule(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'matchValue',
+          'matchNormalized',
+          'ledgerProfile',
+          'type',
+          'category',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'matchValue',
+          'matchNormalized',
+          'ledgerProfile',
+          'type',
+          'category',
+          'customCategory',
+          'vendor',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && data.matchValue is string
+        && data.matchValue.size() >= 2
+        && data.matchValue.size() <= 60
+        && data.matchNormalized is string
+        && data.matchNormalized.size() >= 2
+        && data.matchNormalized.size() <= 60
+        && isValidProfileValue(data.ledgerProfile)
+        && isValidTransactionType(data.type)
+        && isValidCategoryForType(data.type, data.category)
+        && isValidCustomCategory(data)
+        && isValidVendorField(data)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCategoryConfig(data, userId, profileId) {
+      return data.keys().hasAll([
+          'userId',
+          'ledgerProfile',
+          'hiddenExpenseCategories',
+          'hiddenIncomeCategories',
+          'customExpenseCategories',
+          'customIncomeCategories',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'ledgerProfile',
+          'hiddenExpenseCategories',
+          'hiddenIncomeCategories',
+          'customExpenseCategories',
+          'customIncomeCategories',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == userId
+        && data.userId == request.auth.uid
+        && isValidProfileValue(data.ledgerProfile)
+        && data.ledgerProfile == profileId
+        && isValidCategoryStringList(data.hiddenExpenseCategories)
+        && isValidCategoryStringList(data.hiddenIncomeCategories)
+        && isValidCategoryStringList(data.customExpenseCategories)
+        && isValidCategoryStringList(data.customIncomeCategories)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // Private user profile (PII isolated strictly to owner)
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -284,6 +606,8 @@ service cloud.firestore {
           'ledgerProfile',
           'usesMultipleOnlineAccounts',
           'onlineAccounts',
+          'onlineAccountMinBalances',
+          'settlementAccounts',
           'updatedAt'
         ]);
 
@@ -306,7 +630,11 @@ service cloud.firestore {
           && isValidTransaction(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId));
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            !('recurringId' in incoming())
+            || existsAfter(/databases/$(database)/documents/users/$(userId)/recurringTransactions/$(incoming().recurringId))
+          );
 
         allow update: if isVerified()
           && isValidId(userId)
@@ -316,15 +644,26 @@ service cloud.firestore {
           && incoming().userId == existing().userId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && (!('recurringId' in existing()) || incoming().recurringId == existing().recurringId)
           && incoming().diff(existing()).affectedKeys().hasOnly([
+            'ledgerProfile',
             'type',
+            'entryKind',
+            'settlementAccount',
             'paymentMethod',
             'onlineAccount',
+            'transferFromMethod',
+            'transferFromAccount',
+            'transferToMethod',
+            'transferToAccount',
             'date',
             'monthKey',
             'category',
             'customCategory',
+            'vendor',
             'amount',
+            'cutOffsetAmount',
+            'cutGroupId',
             'updatedAt'
           ])
           && exists(/databases/$(database)/documents/users/$(userId));
@@ -336,10 +675,10 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/users/$(userId));
       }
 
-      // Student monthly budget subcollection
+      // User monthly budget subcollection (keyed by YYYY-MM or YYYY-MM__profile)
       match /budgets/{budgetId} {
         allow get: if isValidId(userId)
-          && isValidMonthKey(budgetId)
+          && isValidBudgetId(budgetId)
           && isOwner(userId)
           && exists(/databases/$(database)/documents/users/$(userId));
 
@@ -348,7 +687,7 @@ service cloud.firestore {
 
         allow create: if isVerified()
           && isValidId(userId)
-          && isValidMonthKey(budgetId)
+          && isValidBudgetId(budgetId)
           && isOwner(userId)
           && isValidMonthlyBudget(incoming(), userId, budgetId)
           && incoming().createdAt == request.time
@@ -357,19 +696,164 @@ service cloud.firestore {
 
         allow update: if isVerified()
           && isValidId(userId)
-          && isValidMonthKey(budgetId)
+          && isValidBudgetId(budgetId)
           && isOwner(userId)
           && isValidMonthlyBudget(incoming(), userId, budgetId)
           && incoming().userId == existing().userId
           && incoming().monthKey == existing().monthKey
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'alertThresholdPct', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['ledgerProfile', 'amount', 'alertThresholdPct', 'updatedAt'])
           && exists(/databases/$(database)/documents/users/$(userId));
 
         allow delete: if isVerified()
           && isValidId(userId)
-          && isValidMonthKey(budgetId)
+          && isValidBudgetId(budgetId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // User recurring transaction schedules
+      match /recurringTransactions/{recurringId} {
+        allow get: if isValidId(userId)
+          && isValidId(recurringId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(recurringId)
+          && isOwner(userId)
+          && isValidRecurringTransaction(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(recurringId)
+          && isOwner(userId)
+          && isValidRecurringTransaction(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'ledgerProfile',
+            'title',
+            'type',
+            'paymentMethod',
+            'onlineAccount',
+            'category',
+            'customCategory',
+            'vendor',
+            'amount',
+            'frequency',
+            'dayOfMonth',
+            'dayOfWeek',
+            'startDate',
+            'nextRunDate',
+            'lastRunDate',
+            'active',
+            'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(recurringId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // User permanent UPI ID & online account category rules
+      match /categoryRules/{ruleId} {
+        allow get: if isValidId(userId)
+          && isValidId(ruleId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(ruleId)
+          && isOwner(userId)
+          && isValidCategoryRule(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(ruleId)
+          && isOwner(userId)
+          && isValidCategoryRule(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'matchValue',
+            'matchNormalized',
+            'ledgerProfile',
+            'type',
+            'category',
+            'customCategory',
+            'vendor',
+            'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(ruleId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+      }
+
+      // User per-ledger-profile category customizations
+      match /categoryConfigs/{profileId} {
+        allow get: if isValidId(userId)
+          && isValidProfileValue(profileId)
+          && isOwner(userId)
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow list: if isOwner(userId)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidProfileValue(profileId)
+          && isOwner(userId)
+          && isValidCategoryConfig(incoming(), userId, profileId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidProfileValue(profileId)
+          && isOwner(userId)
+          && isValidCategoryConfig(incoming(), userId, profileId)
+          && incoming().userId == existing().userId
+          && incoming().ledgerProfile == existing().ledgerProfile
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'hiddenExpenseCategories',
+            'hiddenIncomeCategories',
+            'customExpenseCategories',
+            'customIncomeCategories',
+            'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidProfileValue(profileId)
           && isOwner(userId)
           && exists(/databases/$(database)/documents/users/$(userId));
       }

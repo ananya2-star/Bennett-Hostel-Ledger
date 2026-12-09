@@ -1,4 +1,5 @@
 import {
+  ArrowLeftRight,
   Award,
   Backpack,
   Banknote,
@@ -10,12 +11,16 @@ import {
   CircleDollarSign,
   Film,
   GraduationCap,
+  Hammer,
+  HeartHandshake,
   HeartPulse,
   Home,
   Landmark,
   Laptop,
+  Megaphone,
   Package,
   PiggyBank,
+  Receipt,
   Repeat,
   RotateCcw,
   ShieldCheck,
@@ -23,10 +28,14 @@ import {
   ShoppingCart,
   Sparkles,
   Store,
+  Tag,
   TrendingUp,
+  Trophy,
+  UserCheck,
   Users,
   Utensils,
   Wallet,
+  Wrench,
   Zap,
   type LucideProps,
 } from 'lucide-react';
@@ -48,6 +57,10 @@ export function CategoryIcon({ category, ...props }: CategoryIconProps) {
       return <BedDouble {...props} />;
     case 'Utilities & Bills':
       return <Zap {...props} />;
+    case 'Home & Maintenance':
+      return <Hammer {...props} />;
+    case 'Family & Kids':
+      return <HeartHandshake {...props} />;
     case 'Shopping':
       return <ShoppingBag {...props} />;
     case 'Books & Stationery':
@@ -66,8 +79,16 @@ export function CategoryIcon({ category, ...props }: CategoryIconProps) {
       return <HeartPulse {...props} />;
     case 'Subscriptions':
       return <Repeat {...props} />;
+    case 'Purchase':
+      return <Receipt {...props} />;
     case 'Business & Operations':
       return <Building2 {...props} />;
+    case 'Payroll & Contractors':
+      return <UserCheck {...props} />;
+    case 'Supplies & Equipment':
+      return <Wrench {...props} />;
+    case 'Marketing & Ads':
+      return <Megaphone {...props} />;
     case 'Tax & Insurance':
       return <ShieldCheck {...props} />;
     case 'Investing':
@@ -76,8 +97,15 @@ export function CategoryIcon({ category, ...props }: CategoryIconProps) {
       return <Package {...props} />;
     case 'Salary':
       return <Landmark {...props} />;
+    case 'Bonus & Commission':
+      return <Trophy {...props} />;
+    case 'Business Income':
     case 'Business Revenue':
       return <Store {...props} />;
+    case 'Sales':
+      return <TrendingUp {...props} />;
+    case 'Client Retainer':
+      return <Briefcase {...props} />;
     case 'Freelance & Consulting':
       return <Laptop {...props} />;
     case 'Pocket Money':
@@ -90,11 +118,18 @@ export function CategoryIcon({ category, ...props }: CategoryIconProps) {
       return <Briefcase {...props} />;
     case 'Rental & Dividends':
       return <PiggyBank {...props} />;
+    case 'Household Budget':
+      return <Home {...props} />;
     case 'Family Contribution':
       return <Users {...props} />;
     case 'Refunds':
       return <RotateCcw {...props} />;
     case 'Other Income':
       return <CircleDollarSign {...props} />;
+    case 'Contri & Settlement':
+    case 'Account Transfer':
+      return <ArrowLeftRight {...props} />;
+    default:
+      return <Tag {...props} />;
   }
 }

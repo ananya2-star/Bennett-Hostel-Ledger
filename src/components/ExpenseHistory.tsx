@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   ArrowDownLeft,
+  ArrowLeftRight,
   ArrowUpRight,
   Banknote,
   CheckCircle2,
@@ -8,6 +9,8 @@ import {
   Landmark,
   Pencil,
   Plus,
+  RotateCcw,
+  Scissors,
   Search,
   Smartphone,
   Trash2,
@@ -24,42 +27,74 @@ import {
   DATE_REGEX,
   formatDisplayDate,
   formatINR,
-  formatMonthYear,
   getDateGroupContext,
+  getEffectiveCategories,
+  getEffectivePersonalAmount,
+  getTransferSummaryLabel,
+  getUncutAmount,
   MAX_CUSTOM_CATEGORY_LENGTH,
   MAX_ONLINE_ACCOUNT_LENGTH,
+  MAX_RULE_MATCH_LENGTH,
+  MAX_SETTLEMENT_ACCOUNT_LENGTH,
+  MAX_VENDOR_LENGTH,
+  MIN_RULE_MATCH_LENGTH,
   sanitizeAmount,
   sanitizeOnlineAccount,
+  sanitizeSettlementAccount,
+  sanitizeVendor,
 } from '../lib/formatters';
-import type { TransactionInput } from '../services/expenseService';
+import type {
+  CategoryRuleInput,
+  TransactionInput,
+} from '../services/expenseService';
 import {
-  CATEGORY_META,
-  EXPENSE_CATEGORIES,
-  INCOME_CATEGORIES,
+  ALL_PAYMENT_METHODS,
+  getCategoryMeta,
+  getEffectiveEntryKind,
+  LEDGER_PROFILES,
+  LEDGER_PROFILE_META,
   PAYMENT_METHODS,
+  type CategoryConfigRecord,
+  type CategoryRuleRecord,
+  type EntryKind,
   type ExpenseRecord,
+  type LedgerProfile,
   type PaymentMethod,
   type TransactionCategory,
   type TransactionType,
+  type WalletPaymentMethod,
 } from '../types/expense';
 import { CategoryIcon } from './CategoryIcon';
 import { CsvImportModal } from './CsvImportModal';
 
 interface ExpenseHistoryProps {
-  selectedMonth: string;
+  ledgerProfile: LedgerProfile;
+  periodTitle: string;
+  periodPhrase: string;
+  periodFileSlug: string;
   transactions: ExpenseRecord[];
+  allModeTransactions?: ExpenseRecord[];
   onlineAccounts: string[];
+  settlementAccounts?: string[];
+  categoryConfigs?: Partial<Record<LedgerProfile, CategoryConfigRecord>>;
+  expenseCategories?: string[];
+  incomeCategories?: string[];
+  categoryRules?: CategoryRuleRecord[];
   loading: boolean;
   onUpdateTransaction: (
     expenseId: string,
     input: TransactionInput,
+    options?: { existingCutOffsetAmount?: number },
   ) => Promise<void>;
   onDeleteTransaction: (expenseId: string) => Promise<void>;
   onImportTransactions: (inputs: TransactionInput[]) => Promise<number>;
+  onSaveCategoryRule?: (input: CategoryRuleInput) => Promise<void>;
+  onOpenCutModal?: () => void;
+  onUncutTransactions?: (expenseIds: string[]) => Promise<void>;
   onFocusAddForm?: () => void;
 }
 
-type TypeFilter = 'all' | TransactionType;
+type TypeFilter = 'all' | TransactionType | 'transfer';
 type PaymentFilter = 'all' | PaymentMethod;
 type CategoryFilter = 'All' | TransactionCategory;
 
@@ -71,16 +106,29 @@ interface DateGroup {
 }
 
 export function ExpenseHistory({
-  selectedMonth,
+  ledgerProfile,
+  periodTitle,
+  periodPhrase,
+  periodFileSlug,
   transactions,
+  allModeTransactions,
   onlineAccounts,
+  settlementAccounts = [],
+  categoryConfigs = {},
+  expenseCategories,
+  incomeCategories,
+  categoryRules = [],
   loading,
   onUpdateTransaction,
   onDeleteTransaction,
   onImportTransactions,
+  onSaveCategoryRule,
+  onOpenCutModal,
+  onUncutTransactions,
   onFocusAddForm,
 }: ExpenseHistoryProps) {
   const { theme } = useTheme();
+  const profileMeta = LEDGER_PROFILE_META[ledgerProfile];
   const [searchQuery, setSearchQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
   const [paymentFilter, setPaymentFilter] = useState<PaymentFilter>('all');
@@ -89,9 +137,20 @@ export function ExpenseHistory({
 
   const [showImportModal, setShowImportModal] = useState(false);
   const [csvStatus, setCsvStatus] = useState<string | null>(null);
+  const [uncutBusyId, setUncutBusyId] = useState<string | null>(null);
 
   const [editingItem, setEditingItem] = useState<ExpenseRecord | null>(null);
+  const [editLedgerProfile, setEditLedgerProfile] =
+    useState<LedgerProfile>(ledgerProfile);
   const [editType, setEditType] = useState<TransactionType>('expense');
+  const [editEntryKind, setEditEntryKind] = useState<EntryKind>('standard');
+  const [editSettlementAccount, setEditSettlementAccount] = useState('');
+  const [editTransferFromMethod, setEditTransferFromMethod] =
+    useState<WalletPaymentMethod>('Online');
+  const [editTransferFromAccount, setEditTransferFromAccount] = useState('');
+  const [editTransferToMethod, setEditTransferToMethod] =
+    useState<WalletPaymentMethod>('Cash');
+  const [editTransferToAccount, setEditTransferToAccount] = useState('');
   const [editPaymentMethod, setEditPaymentMethod] =
     useState<PaymentMethod>('Online');
   const [editOnlineAccount, setEditOnlineAccount] = useState('');
@@ -99,7 +158,10 @@ export function ExpenseHistory({
   const [editCategory, setEditCategory] =
     useState<TransactionCategory>('Food');
   const [editCustomCategory, setEditCustomCategory] = useState('');
+  const [editVendor, setEditVendor] = useState('');
   const [editAmount, setEditAmount] = useState('');
+  const [saveEditAsRule, setSaveEditAsRule] = useState(false);
+  const [editRuleMatch, setEditRuleMatch] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [editSaving, setEditSaving] = useState(false);
 
@@ -137,18 +199,103 @@ export function ExpenseHistory({
     return list;
   }, [onlineAccounts, transactions]);
 
+  const availableSettlementAccounts = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const acc of settlementAccounts) {
+      const cleaned = sanitizeSettlementAccount(acc);
+      if (!cleaned) continue;
+      const lower = cleaned.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        list.push(cleaned);
+      }
+    }
+    for (const tx of transactions) {
+      const cleaned = sanitizeSettlementAccount(tx.settlementAccount);
+      if (cleaned) {
+        const lower = cleaned.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          list.push(cleaned);
+        }
+      }
+    }
+    return list;
+  }, [settlementAccounts, transactions]);
+
+  const filterExpenseCategories = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const base =
+      expenseCategories ??
+      getEffectiveCategories(
+        ledgerProfile,
+        'expense',
+        categoryConfigs[ledgerProfile],
+      );
+    for (const c of base) {
+      const lower = c.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        list.push(c);
+      }
+    }
+    for (const tx of transactions) {
+      if (tx.type === 'expense' && tx.category) {
+        const lower = tx.category.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          list.push(tx.category);
+        }
+      }
+    }
+    return list;
+  }, [expenseCategories, ledgerProfile, categoryConfigs, transactions]);
+
+  const filterIncomeCategories = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    const base =
+      incomeCategories ??
+      getEffectiveCategories(
+        ledgerProfile,
+        'income',
+        categoryConfigs[ledgerProfile],
+      );
+    for (const c of base) {
+      const lower = c.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        list.push(c);
+      }
+    }
+    for (const tx of transactions) {
+      if (tx.type === 'income' && tx.category) {
+        const lower = tx.category.toLowerCase();
+        if (!seen.has(lower)) {
+          seen.add(lower);
+          list.push(tx.category);
+        }
+      }
+    }
+    return list;
+  }, [incomeCategories, ledgerProfile, categoryConfigs, transactions]);
+
   const handleTypeFilterChange = (nextType: TypeFilter) => {
     setTypeFilter(nextType);
-    if (
+    if (nextType === 'transfer') {
+      setCategoryFilter('All');
+    } else if (
       nextType === 'expense' &&
       categoryFilter !== 'All' &&
-      !(EXPENSE_CATEGORIES as readonly string[]).includes(categoryFilter)
+      !filterExpenseCategories.includes(categoryFilter)
     ) {
       setCategoryFilter('All');
     } else if (
       nextType === 'income' &&
       categoryFilter !== 'All' &&
-      !(INCOME_CATEGORIES as readonly string[]).includes(categoryFilter)
+      !filterIncomeCategories.includes(categoryFilter)
     ) {
       setCategoryFilter('All');
     }
@@ -156,7 +303,7 @@ export function ExpenseHistory({
 
   const handlePaymentFilterChange = (nextMethod: PaymentFilter) => {
     setPaymentFilter(nextMethod);
-    if (nextMethod === 'Cash') {
+    if (nextMethod === 'Cash' || nextMethod === 'Contri') {
       setAccountFilter('all');
     }
   };
@@ -164,29 +311,77 @@ export function ExpenseHistory({
   const filteredTransactions = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     return transactions.filter((item) => {
-      if (typeFilter !== 'all' && item.type !== typeFilter) return false;
-      if (paymentFilter !== 'all' && item.paymentMethod !== paymentFilter) {
-        return false;
+      const kind = getEffectiveEntryKind(item);
+      if (typeFilter === 'transfer') {
+        if (kind !== 'account_transfer') return false;
+      } else if (typeFilter === 'expense') {
+        if (item.type !== 'expense' || kind === 'account_transfer') return false;
+      } else if (typeFilter === 'income') {
+        if (item.type !== 'income') return false;
+      }
+
+      if (paymentFilter !== 'all') {
+        if (kind === 'account_transfer') {
+          if (
+            item.transferFromMethod !== paymentFilter &&
+            item.transferToMethod !== paymentFilter
+          ) {
+            return false;
+          }
+        } else if (item.paymentMethod !== paymentFilter) {
+          return false;
+        }
       }
       if (accountFilter !== 'all') {
-        if (item.paymentMethod !== 'Online') return false;
-        if (accountFilter === '__unassigned__') {
-          if (item.onlineAccount) return false;
-        } else if (item.onlineAccount !== accountFilter) {
-          return false;
+        if (kind === 'account_transfer') {
+          const matchesFrom =
+            item.transferFromMethod === 'Online' &&
+            (accountFilter === '__unassigned__'
+              ? !item.transferFromAccount
+              : item.transferFromAccount === accountFilter);
+          const matchesTo =
+            item.transferToMethod === 'Online' &&
+            (accountFilter === '__unassigned__'
+              ? !item.transferToAccount
+              : item.transferToAccount === accountFilter);
+          if (!matchesFrom && !matchesTo) return false;
+        } else {
+          if (item.paymentMethod !== 'Online') return false;
+          if (accountFilter === '__unassigned__') {
+            if (item.onlineAccount) return false;
+          } else if (item.onlineAccount !== accountFilter) {
+            return false;
+          }
         }
       }
       if (categoryFilter !== 'All' && item.category !== categoryFilter) {
         return false;
       }
       if (query) {
-        const metaLabel = CATEGORY_META[item.category]?.label ?? item.category;
+        const metaLabel = getCategoryMeta(item.category).label;
+        const kindHint =
+          kind === 'account_transfer'
+            ? `transfer ${getTransferSummaryLabel(item)}`
+            : kind === 'contri_they_paid'
+              ? 'contri paid by'
+              : kind === 'contri_i_paid'
+                ? 'contri paid for'
+                : kind === 'settlement_paid'
+                  ? 'settlement settled paid'
+                  : kind === 'settlement_received'
+                    ? 'settlement received back'
+                    : '';
         const haystack = [
           item.category,
           metaLabel,
+          item.vendor ?? '',
           item.customCategory ?? '',
+          item.settlementAccount ?? '',
+          kindHint,
           item.paymentMethod ?? '',
           item.onlineAccount ?? '',
+          item.transferFromAccount ?? '',
+          item.transferToAccount ?? '',
           item.type,
           formatDisplayDate(item.date),
           item.date,
@@ -232,10 +427,12 @@ export function ExpenseHistory({
       let dailySpent = 0;
       let dailyReceived = 0;
       for (const item of items) {
+        const personalAmt = getEffectivePersonalAmount(item);
+        if (personalAmt <= 0) continue;
         if (item.type === 'income') {
-          dailyReceived += item.amount;
+          dailyReceived += personalAmt;
         } else {
-          dailySpent += item.amount;
+          dailySpent += personalAmt;
         }
       }
       return { date, dailySpent, dailyReceived, items };
@@ -243,21 +440,44 @@ export function ExpenseHistory({
   }, [filteredTransactions]);
 
   const openEditModal = (item: ExpenseRecord) => {
+    const kind = getEffectiveEntryKind(item);
     setEditingItem(item);
+    setEditLedgerProfile(item.ledgerProfile);
     setEditType(item.type);
-    setEditPaymentMethod(item.paymentMethod ?? 'Online');
+    setEditEntryKind(kind);
+    setEditSettlementAccount(item.settlementAccount ?? '');
+    setEditTransferFromMethod(item.transferFromMethod ?? 'Online');
+    setEditTransferFromAccount(item.transferFromAccount ?? '');
+    setEditTransferToMethod(item.transferToMethod ?? 'Cash');
+    setEditTransferToAccount(item.transferToAccount ?? '');
+    setEditPaymentMethod(
+      kind === 'contri_they_paid'
+        ? 'Contri'
+        : (item.paymentMethod ?? 'Online'),
+    );
     setEditOnlineAccount(item.onlineAccount ?? '');
     setEditDate(item.date);
     setEditCategory(item.category);
     setEditCustomCategory(item.customCategory ?? '');
+    setEditVendor(item.vendor ?? '');
     setEditAmount(String(item.amount));
+    setSaveEditAsRule(false);
+    setEditRuleMatch(
+      item.onlineAccount ?? item.vendor ?? item.customCategory ?? '',
+    );
     setEditError(null);
   };
 
   const handleEditTypeSwitch = (nextType: TransactionType) => {
+    if (editEntryKind !== 'standard') return;
     if (nextType === editType) return;
     setEditType(nextType);
-    setEditCategory(nextType === 'expense' ? 'Food' : 'Salary');
+    const meta = LEDGER_PROFILE_META[editLedgerProfile];
+    setEditCategory(
+      nextType === 'expense'
+        ? meta.defaultExpenseCategory
+        : meta.defaultIncomeCategory,
+    );
     setEditCustomCategory('');
   };
 
@@ -277,22 +497,123 @@ export function ExpenseHistory({
       return;
     }
 
+    const isTransfer = editEntryKind === 'account_transfer';
+    const isContriOrSettlement =
+      editEntryKind !== 'standard' && !isTransfer;
+
+    const cleanSettlement = sanitizeSettlementAccount(editSettlementAccount);
+    if (isContriOrSettlement && !cleanSettlement) {
+      setEditError(
+        'Enter the person or settlement account name for this Contri entry.',
+      );
+      return;
+    }
+
+    if (isTransfer) {
+      if (
+        editTransferFromMethod === 'Cash' &&
+        editTransferToMethod === 'Cash'
+      ) {
+        setEditError('Source and destination accounts cannot both be Cash.');
+        return;
+      }
+      const cleanFrom = sanitizeOnlineAccount(
+        editTransferFromMethod,
+        editTransferFromAccount,
+      );
+      const cleanTo = sanitizeOnlineAccount(
+        editTransferToMethod,
+        editTransferToAccount,
+      );
+      if (
+        editTransferFromMethod === 'Online' &&
+        editTransferToMethod === 'Online' &&
+        (cleanFrom ?? '').toLowerCase() === (cleanTo ?? '').toLowerCase()
+      ) {
+        setEditError(
+          'Select two different online accounts when transferring between banks/wallets.',
+        );
+        return;
+      }
+    }
+
+    const effectivePaymentMethod: PaymentMethod = isTransfer
+      ? editTransferFromMethod
+      : editEntryKind === 'contri_they_paid'
+        ? 'Contri'
+        : editPaymentMethod === 'Contri'
+          ? 'Online'
+          : editPaymentMethod;
+
     const supportsCustom =
       editCategory === 'Others' || editCategory === 'Other Income';
     const trimmedCustom = editCustomCategory.trim();
+    const cleanVendor = sanitizeVendor(editVendor);
+
+    const trimmedRuleMatch = editRuleMatch.trim().slice(0, MAX_RULE_MATCH_LENGTH);
+    if (
+      !isTransfer &&
+      saveEditAsRule &&
+      onSaveCategoryRule &&
+      trimmedRuleMatch.length < MIN_RULE_MATCH_LENGTH
+    ) {
+      setEditError(
+        `Enter at least ${MIN_RULE_MATCH_LENGTH} characters for the permanent UPI ID or account tag.`,
+      );
+      return;
+    }
+
+    const cleanFromAccount = isTransfer
+      ? sanitizeOnlineAccount(editTransferFromMethod, editTransferFromAccount)
+      : undefined;
+    const cleanToAccount = isTransfer
+      ? sanitizeOnlineAccount(editTransferToMethod, editTransferToAccount)
+      : undefined;
 
     setEditSaving(true);
     try {
-      await onUpdateTransaction(editingItem.id, {
-        type: editType,
-        paymentMethod: editPaymentMethod,
-        onlineAccount: sanitizeOnlineAccount(editPaymentMethod, editOnlineAccount),
-        date: editDate,
-        category: editCategory,
-        customCategory:
-          supportsCustom && trimmedCustom ? trimmedCustom : undefined,
-        amount: parsedAmount,
-      });
+      await onUpdateTransaction(
+        editingItem.id,
+        {
+          ledgerProfile: editLedgerProfile,
+          type: isTransfer ? 'expense' : editType,
+          entryKind: editEntryKind,
+          settlementAccount: isContriOrSettlement ? cleanSettlement : undefined,
+          paymentMethod: effectivePaymentMethod,
+          onlineAccount: isTransfer
+            ? cleanFromAccount
+            : sanitizeOnlineAccount(effectivePaymentMethod, editOnlineAccount),
+          transferFromMethod: isTransfer ? editTransferFromMethod : undefined,
+          transferFromAccount: cleanFromAccount,
+          transferToMethod: isTransfer ? editTransferToMethod : undefined,
+          transferToAccount: cleanToAccount,
+          date: editDate,
+          category: isTransfer ? 'Account Transfer' : editCategory,
+          customCategory:
+            !isTransfer && supportsCustom && trimmedCustom
+              ? trimmedCustom
+              : undefined,
+          vendor: cleanVendor,
+          amount: parsedAmount,
+        },
+        { existingCutOffsetAmount: editingItem.cutOffsetAmount },
+      );
+      if (
+        !isTransfer &&
+        saveEditAsRule &&
+        onSaveCategoryRule &&
+        trimmedRuleMatch
+      ) {
+        await onSaveCategoryRule({
+          matchValue: trimmedRuleMatch,
+          ledgerProfile: editLedgerProfile,
+          type: editType,
+          category: editCategory,
+          customCategory:
+            supportsCustom && trimmedCustom ? trimmedCustom : undefined,
+          vendor: cleanVendor,
+        });
+      }
       setEditingItem(null);
     } catch (err) {
       setEditError(
@@ -300,6 +621,23 @@ export function ExpenseHistory({
       );
     } finally {
       setEditSaving(false);
+    }
+  };
+
+  const handleUncutSingleItem = async (item: ExpenseRecord) => {
+    if (!onUncutTransactions) return;
+    setUncutBusyId(item.id);
+    try {
+      const source = allModeTransactions ?? transactions;
+      const groupIds = item.cutGroupId
+        ? source
+            .filter((t) => t.cutGroupId === item.cutGroupId)
+            .map((t) => t.id)
+        : [item.id];
+      await onUncutTransactions(groupIds.length > 0 ? groupIds : [item.id]);
+      setCsvStatus('Restored cut transaction amount back into overview.');
+    } finally {
+      setUncutBusyId(null);
     }
   };
 
@@ -318,10 +656,12 @@ export function ExpenseHistory({
     let spent = 0;
     let received = 0;
     for (const item of filteredTransactions) {
+      const personalAmt = getEffectivePersonalAmount(item);
+      if (personalAmt <= 0) continue;
       if (item.type === 'income') {
-        received += item.amount;
+        received += personalAmt;
       } else {
-        spent += item.amount;
+        spent += personalAmt;
       }
     }
     return { spent, received };
@@ -331,11 +671,12 @@ export function ExpenseHistory({
     if (transactions.length === 0) return;
     const { csvContent, filename } = exportTransactionsToCsv(
       transactions,
-      selectedMonth,
+      periodFileSlug,
+      ledgerProfile,
     );
     downloadCsvFile(csvContent, filename);
     setCsvStatus(
-      `Exported ${transactions.length} transaction${transactions.length === 1 ? '' : 's'} for ${formatMonthYear(selectedMonth)}.`,
+      `Exported ${transactions.length} ${profileMeta.label.toLowerCase()} transaction${transactions.length === 1 ? '' : 's'} for ${periodTitle}.`,
     );
   };
 
@@ -354,8 +695,33 @@ export function ExpenseHistory({
     accountFilter !== 'all' ||
     categoryFilter !== 'All';
 
-  const editCategories =
-    editType === 'expense' ? EXPENSE_CATEGORIES : INCOME_CATEGORIES;
+  const editCategories = useMemo(() => {
+    const modeCats = getEffectiveCategories(
+      editLedgerProfile,
+      editType,
+      categoryConfigs[editLedgerProfile],
+    );
+    const seen = new Set<string>();
+    const merged: string[] = [];
+    for (const c of modeCats) {
+      const lower = c.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        merged.push(c);
+      }
+    }
+    if (
+      editingItem &&
+      editingItem.ledgerProfile === editLedgerProfile &&
+      editingItem.type === editType &&
+      editCategory &&
+      !seen.has(editCategory.toLowerCase())
+    ) {
+      merged.push(editCategory);
+    }
+    return merged;
+  }, [editLedgerProfile, editType, categoryConfigs, editingItem, editCategory]);
+
   const editSupportsCustom =
     editCategory === 'Others' || editCategory === 'Other Income';
 
@@ -367,7 +733,7 @@ export function ExpenseHistory({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="font-display text-xl font-bold text-[#232925] dark:text-[#EDEBE4]">
-            Transaction History
+            {profileMeta.label} History
           </h2>
           <p className="text-xs font-medium text-[#525B56] dark:text-[#9CA8A0] tabular-nums">
             {filteredTransactions.length}{' '}
@@ -380,6 +746,17 @@ export function ExpenseHistory({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {onOpenCutModal && (
+            <button
+              type="button"
+              onClick={onOpenCutModal}
+              className="cartoon-btn inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#EAF2FF] dark:bg-[#1B2533] hover:bg-[#DCEAFE] dark:hover:bg-[#223042] px-3 py-1.5 text-xs font-bold text-[#2C5E8A] dark:text-[#8CBFE8] whitespace-nowrap"
+            >
+              <Scissors className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Cut / Offset</span>
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => setShowImportModal(true)}
@@ -449,7 +826,7 @@ export function ExpenseHistory({
             type="search"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search by category, label, account, amount, or date..."
+            placeholder="Search by vendor, category, account, amount, or date..."
             aria-label="Search transactions"
             className="w-full min-h-[42px] rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFFBF2] dark:bg-[#141917] pl-9 pr-9 py-2 text-xs sm:text-sm text-[#232925] dark:text-[#EDEBE4] placeholder:text-[#7A817C] dark:placeholder:text-[#738077] focus:outline-none"
           />
@@ -477,6 +854,7 @@ export function ExpenseHistory({
                 { id: 'all', label: 'All' },
                 { id: 'expense', label: 'Expenses' },
                 { id: 'income', label: 'Income' },
+                { id: 'transfer', label: 'Transfers' },
               ] as const
             ).map((tab) => {
               const active = typeFilter === tab.id;
@@ -503,13 +881,12 @@ export function ExpenseHistory({
           <div
             role="tablist"
             aria-label="Filter by payment method"
-            className="inline-flex rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFF5DC] dark:bg-[#141917] p-0.5"
+            className="inline-flex flex-wrap rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFF5DC] dark:bg-[#141917] p-0.5"
           >
             {(
               [
                 { id: 'all', label: 'Any method' },
-                { id: 'Cash', label: 'Cash' },
-                { id: 'Online', label: 'Online' },
+                ...ALL_PAYMENT_METHODS.map((m) => ({ id: m, label: m })),
               ] as const
             ).map((tab) => {
               const active = paymentFilter === tab.id;
@@ -550,7 +927,7 @@ export function ExpenseHistory({
               <option value="All">All categories</option>
               {typeFilter !== 'income' && (
                 <optgroup label="Expense Categories">
-                  {EXPENSE_CATEGORIES.map((cat) => (
+                  {filterExpenseCategories.map((cat) => (
                     <option key={cat} value={cat}>
                       {cat}
                     </option>
@@ -559,7 +936,7 @@ export function ExpenseHistory({
               )}
               {typeFilter !== 'expense' && (
                 <optgroup label="Income Sources">
-                  {INCOME_CATEGORIES.map((cat) => (
+                  {filterIncomeCategories.map((cat) => (
                     <option key={cat} value={cat}>
                       {cat}
                     </option>
@@ -569,27 +946,29 @@ export function ExpenseHistory({
             </select>
           </div>
 
-          {paymentFilter !== 'Cash' && availableOnlineAccounts.length > 0 && (
-            <div>
-              <label htmlFor="history-account-filter" className="sr-only">
-                Filter by online account
-              </label>
-              <select
-                id="history-account-filter"
-                value={accountFilter}
-                onChange={(e) => setAccountFilter(e.target.value)}
-                className="w-full sm:w-auto min-w-[180px] min-h-[40px] rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#EAF2FF] dark:bg-[#1B2533] px-3 py-1.5 text-xs font-semibold text-[#2C5E8A] dark:text-[#98C5EB] focus:outline-none"
-              >
-                <option value="all">All online accounts</option>
-                {availableOnlineAccounts.map((acc) => (
-                  <option key={acc} value={acc}>
-                    {acc}
-                  </option>
-                ))}
-                <option value="__unassigned__">Unassigned online</option>
-              </select>
-            </div>
-          )}
+          {paymentFilter !== 'Cash' &&
+            paymentFilter !== 'Contri' &&
+            availableOnlineAccounts.length > 0 && (
+              <div>
+                <label htmlFor="history-account-filter" className="sr-only">
+                  Filter by online account
+                </label>
+                <select
+                  id="history-account-filter"
+                  value={accountFilter}
+                  onChange={(e) => setAccountFilter(e.target.value)}
+                  className="w-full sm:w-auto min-w-[180px] min-h-[40px] rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#EAF2FF] dark:bg-[#1B2533] px-3 py-1.5 text-xs font-semibold text-[#2C5E8A] dark:text-[#98C5EB] focus:outline-none"
+                >
+                  <option value="all">All online accounts</option>
+                  {availableOnlineAccounts.map((acc) => (
+                    <option key={acc} value={acc}>
+                      {acc}
+                    </option>
+                  ))}
+                  <option value="__unassigned__">Unassigned online</option>
+                </select>
+              </div>
+            )}
         </div>
       </div>
 
@@ -608,12 +987,12 @@ export function ExpenseHistory({
           <div className="rounded-2xl border-2 border-dashed border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#161B19] px-5 py-12 text-center">
             <p className="text-sm font-bold text-[#232925] dark:text-[#EDEBE4]">
               {!hasActiveFilters
-                ? 'No transactions recorded for this month yet.'
+                ? `No ${profileMeta.label.toLowerCase()} transactions recorded ${periodPhrase} yet.`
                 : 'No transactions match the selected filters.'}
             </p>
             <p className="mt-1 text-xs text-[#525B56] dark:text-[#9CA8A0]">
               {!hasActiveFilters
-                ? 'Record your first expense or received money to start tracking.'
+                ? `Record your first ${profileMeta.label.toLowerCase()} entry to start tracking.`
                 : 'Try adjusting the search, type, payment method, account, or category filter.'}
             </p>
             {!hasActiveFilters && onFocusAddForm && (
@@ -669,11 +1048,51 @@ export function ExpenseHistory({
 
                   <ul className="divide-y divide-[#F0EAE0] dark:divide-[#26302B]">
                     {group.items.map((item) => {
-                      const meta = CATEGORY_META[item.category];
+                      const meta = getCategoryMeta(item.category);
+                      const kind = getEffectiveEntryKind(item);
                       const isIncome = item.type === 'income';
-                      const categoryLabel = item.customCategory
-                        ? `${meta.label} · ${item.customCategory}`
-                        : meta.label;
+                      const isBankTransfer = kind === 'account_transfer';
+                      const isTransferOnly =
+                        isBankTransfer ||
+                        kind === 'contri_i_paid' ||
+                        kind === 'settlement_paid' ||
+                        kind === 'settlement_received';
+                      const cutAmt =
+                        typeof item.cutOffsetAmount === 'number' &&
+                        item.cutOffsetAmount > 0.005
+                          ? Math.min(item.amount, item.cutOffsetAmount)
+                          : 0;
+                      const netRemaining = getUncutAmount(item);
+
+                      const detailParts = [
+                        isBankTransfer ? 'Account Transfer' : meta.label,
+                      ];
+                      if (
+                        item.vendor &&
+                        item.vendor.toLowerCase() !== meta.label.toLowerCase()
+                      ) {
+                        detailParts.push(item.vendor);
+                      }
+                      if (
+                        item.customCategory &&
+                        item.customCategory.toLowerCase() !==
+                          (item.vendor ?? '').toLowerCase()
+                      ) {
+                        detailParts.push(item.customCategory);
+                      }
+                      const categoryLabel = detailParts.join(' · ');
+
+                      const contriSubtitle = isBankTransfer
+                        ? `Transfer · ${getTransferSummaryLabel(item)}`
+                        : kind === 'contri_they_paid'
+                          ? `Contri · Paid by ${item.settlementAccount ?? 'Friend'}`
+                          : kind === 'contri_i_paid'
+                            ? `Paid for ${item.settlementAccount ?? 'Friend'} (receivable)`
+                            : kind === 'settlement_paid'
+                              ? `Settled with ${item.settlementAccount ?? 'Account'}`
+                              : kind === 'settlement_received'
+                                ? `Received from ${item.settlementAccount ?? 'Account'}`
+                                : null;
 
                       return (
                         <li
@@ -699,27 +1118,87 @@ export function ExpenseHistory({
                                   {formatDisplayDate(item.date)}
                                 </span>
                                 <span aria-hidden="true">·</span>
-                                <span>{isIncome ? 'Income' : 'Expense'}</span>
-                                <span aria-hidden="true">·</span>
-                                <span className="inline-flex items-center gap-1">
-                                  {item.paymentMethod === 'Cash' ? (
-                                    <Banknote
-                                      className="h-3 w-3 shrink-0"
-                                      aria-hidden="true"
-                                    />
-                                  ) : item.paymentMethod === 'Online' ? (
-                                    <Smartphone
-                                      className="h-3 w-3 shrink-0"
-                                      aria-hidden="true"
-                                    />
-                                  ) : null}
-                                  <span>
-                                    {item.paymentMethod === 'Online' &&
-                                    item.onlineAccount
-                                      ? `Online · ${item.onlineAccount}`
-                                      : (item.paymentMethod ?? 'Method not set')}
+                                {contriSubtitle ? (
+                                  <span
+                                    className={`font-semibold ${
+                                      isBankTransfer
+                                        ? 'text-[#20615F] dark:text-[#8CD6D4]'
+                                        : 'text-[#5A3E85] dark:text-[#CBB5EE]'
+                                    }`}
+                                  >
+                                    {contriSubtitle}
                                   </span>
-                                </span>
+                                ) : (
+                                  <span>{isIncome ? 'Income' : 'Expense'}</span>
+                                )}
+                                {!isBankTransfer && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="inline-flex items-center gap-1">
+                                      {item.paymentMethod === 'Cash' ? (
+                                        <Banknote
+                                          className="h-3 w-3 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                      ) : item.paymentMethod === 'Online' ? (
+                                        <Smartphone
+                                          className="h-3 w-3 shrink-0"
+                                          aria-hidden="true"
+                                        />
+                                      ) : item.paymentMethod === 'Contri' ? (
+                                        <ArrowLeftRight
+                                          className="h-3 w-3 shrink-0 text-[#5A3E85] dark:text-[#CBB5EE]"
+                                          aria-hidden="true"
+                                        />
+                                      ) : null}
+                                      <span>
+                                        {item.paymentMethod === 'Online' &&
+                                        item.onlineAccount
+                                          ? `Online · ${item.onlineAccount}`
+                                          : (item.paymentMethod ?? 'Method not set')}
+                                      </span>
+                                    </span>
+                                  </>
+                                )}
+                                {item.recurringId && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-semibold text-[#1E6B4B] dark:text-[#74C69D]">
+                                      Auto
+                                    </span>
+                                  </>
+                                )}
+                                {cutAmt > 0.005 && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="inline-flex items-center gap-1 font-semibold text-[#2C5E8A] dark:text-[#8CBFE8]">
+                                      <Scissors
+                                        className="h-3 w-3 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                      <span>
+                                        Cut {formatINR(cutAmt)} · Net{' '}
+                                        {formatINR(netRemaining)}
+                                      </span>
+                                    </span>
+                                    {onUncutTransactions && (
+                                      <button
+                                        type="button"
+                                        disabled={uncutBusyId === item.id}
+                                        onClick={() =>
+                                          void handleUncutSingleItem(item)
+                                        }
+                                        className="inline-flex items-center gap-0.5 font-bold text-[#2C5E8A] dark:text-[#8CBFE8] hover:underline disabled:opacity-50"
+                                      >
+                                        <RotateCcw
+                                          className="h-2.5 w-2.5"
+                                          aria-hidden="true"
+                                        />
+                                        <span>Uncut</span>
+                                      </button>
+                                    )}
+                                  </>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -727,12 +1206,21 @@ export function ExpenseHistory({
                           <div className="flex items-center gap-1 sm:gap-2 shrink-0">
                             <span
                               className={`mr-1 inline-flex items-center gap-0.5 font-mono-num text-sm sm:text-base font-bold ${
-                                isIncome
-                                  ? 'text-[#1E6B4B] dark:text-[#8EE0B4]'
-                                  : 'text-[#232925] dark:text-[#EDEBE4]'
+                                isBankTransfer
+                                  ? 'text-[#20615F] dark:text-[#8CD6D4]'
+                                  : isTransferOnly
+                                    ? 'text-[#5A3E85] dark:text-[#CBB5EE]'
+                                    : isIncome
+                                      ? 'text-[#1E6B4B] dark:text-[#8EE0B4]'
+                                      : 'text-[#232925] dark:text-[#EDEBE4]'
                               }`}
                             >
-                              {isIncome ? (
+                              {isTransferOnly ? (
+                                <ArrowLeftRight
+                                  className="h-3.5 w-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
+                              ) : isIncome ? (
                                 <ArrowDownLeft
                                   className="h-3.5 w-3.5 shrink-0"
                                   aria-hidden="true"
@@ -744,8 +1232,9 @@ export function ExpenseHistory({
                                 />
                               )}
                               <span>
-                                {isIncome ? '+' : '-'}
-                                {formatINR(item.amount)}
+                                {isBankTransfer
+                                  ? formatINR(item.amount)
+                                  : `${isIncome ? '+' : '-'}${formatINR(item.amount)}`}
                               </span>
                             </span>
 
@@ -808,32 +1297,210 @@ export function ExpenseHistory({
               onSubmit={(e) => void handleEditSubmit(e)}
               className="mt-4 space-y-4"
             >
-              {/* Edit Type */}
+              {/* Edit Ledger Mode */}
               <div>
                 <span className="block text-xs font-bold text-[#525B56] dark:text-[#9CA8A0]">
-                  Transaction type
+                  Ledger mode
                 </span>
-                <div className="mt-1.5 grid grid-cols-2 gap-1.5 rounded-2xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFF5DC] dark:bg-[#141917] p-1">
-                  {(['expense', 'income'] as const).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      aria-pressed={editType === t}
-                      onClick={() => handleEditTypeSwitch(t)}
-                      className={`min-h-[40px] rounded-xl px-3 py-1.5 text-sm font-bold transition-colors ${
-                        editType === t
-                          ? 'bg-[#1E6B4B] text-[#FFFDF9] dark:bg-[#2E7D5B]'
-                          : 'text-[#525B56] dark:text-[#9CA8A0]'
-                      }`}
-                    >
-                      {t === 'expense' ? 'Expense' : 'Income'}
-                    </button>
-                  ))}
+                <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {LEDGER_PROFILES.map((pid) => {
+                    const pMeta = LEDGER_PROFILE_META[pid];
+                    const selected = editLedgerProfile === pid;
+                    return (
+                      <button
+                        key={pid}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => setEditLedgerProfile(pid)}
+                        className={`min-h-[38px] rounded-xl border-2 px-2.5 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
+                          selected
+                            ? 'border-[#232925] dark:border-[#74C69D] bg-[#1E6B4B] text-[#FFFDF9] dark:bg-[#2E7D5B]'
+                            : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#141917] text-[#525B56] dark:text-[#9CA8A0]'
+                        }`}
+                      >
+                        {pMeta.label}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
 
+              {/* Edit Type */}
+              <div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="block text-xs font-bold text-[#525B56] dark:text-[#9CA8A0]">
+                    Transaction type
+                  </span>
+                  {editEntryKind !== 'standard' && (
+                    <span className="text-[11px] font-semibold text-[#5A3E85] dark:text-[#CBB5EE]">
+                      {editEntryKind === 'account_transfer'
+                        ? 'Account Transfer'
+                        : editEntryKind === 'contri_they_paid'
+                          ? 'Contri · Paid by friend'
+                          : editEntryKind === 'contri_i_paid'
+                            ? 'Contri · Paid by you'
+                            : editEntryKind === 'settlement_paid'
+                              ? 'Settlement paid'
+                              : 'Settlement received'}
+                    </span>
+                  )}
+                </div>
+                {editEntryKind !== 'account_transfer' && (
+                  <div className="mt-1.5 grid grid-cols-2 gap-1.5 rounded-2xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFF5DC] dark:bg-[#141917] p-1">
+                    {(['expense', 'income'] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        disabled={editEntryKind !== 'standard'}
+                        aria-pressed={editType === t}
+                        onClick={() => handleEditTypeSwitch(t)}
+                        className={`min-h-[40px] rounded-xl px-3 py-1.5 text-sm font-bold transition-colors disabled:opacity-70 ${
+                          editType === t
+                            ? 'bg-[#1E6B4B] text-[#FFFDF9] dark:bg-[#2E7D5B]'
+                            : 'text-[#525B56] dark:text-[#9CA8A0]'
+                        }`}
+                      >
+                        {t === 'expense' ? 'Expense' : 'Income'}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Transfer From / To Editor */}
+              {editEntryKind === 'account_transfer' && (
+                <div className="rounded-2xl border-2 border-dashed border-[#76B0E0] dark:border-[#2C5E8A] bg-[#EAF2FF] dark:bg-[#1B2533] p-3.5 space-y-3">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#2C5E8A] dark:text-[#8CBFE8]">
+                    <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Transfer route</span>
+                  </span>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <span className="text-[11px] font-bold text-[#232925] dark:text-[#EDEBE4]">
+                        From account
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {PAYMENT_METHODS.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setEditTransferFromMethod(m)}
+                            className={`min-h-[36px] rounded-lg border-2 text-xs font-bold ${
+                              editTransferFromMethod === m
+                                ? 'border-[#232925] dark:border-[#76B0E0] bg-[#FFFDF9] text-[#2C5E8A] dark:bg-[#141917] dark:text-[#98C5EB]'
+                                : 'border-[#DFD7C8] dark:border-[#2F3A35] text-[#525B56] dark:text-[#9CA8A0]'
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                      {editTransferFromMethod === 'Online' && (
+                        <input
+                          type="text"
+                          maxLength={MAX_ONLINE_ACCOUNT_LENGTH}
+                          value={editTransferFromAccount}
+                          onChange={(e) =>
+                            setEditTransferFromAccount(e.target.value)
+                          }
+                          placeholder="Source online account"
+                          aria-label="Edit source online account"
+                          className="w-full min-h-[36px] rounded-lg border border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#141917] px-2.5 text-xs text-[#232925] dark:text-[#EDEBE4]"
+                        />
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="text-[11px] font-bold text-[#232925] dark:text-[#EDEBE4]">
+                        To account
+                      </span>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {PAYMENT_METHODS.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setEditTransferToMethod(m)}
+                            className={`min-h-[36px] rounded-lg border-2 text-xs font-bold ${
+                              editTransferToMethod === m
+                                ? 'border-[#232925] dark:border-[#74C69D] bg-[#E7F7EE] text-[#1E6B4B] dark:bg-[#1B3529] dark:text-[#8EE0B4]'
+                                : 'border-[#DFD7C8] dark:border-[#2F3A35] text-[#525B56] dark:text-[#9CA8A0]'
+                            }`}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                      {editTransferToMethod === 'Online' && (
+                        <input
+                          type="text"
+                          maxLength={MAX_ONLINE_ACCOUNT_LENGTH}
+                          value={editTransferToAccount}
+                          onChange={(e) =>
+                            setEditTransferToAccount(e.target.value)
+                          }
+                          placeholder="Destination online account"
+                          aria-label="Edit destination online account"
+                          className="w-full min-h-[36px] rounded-lg border border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#141917] px-2.5 text-xs text-[#232925] dark:text-[#EDEBE4]"
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Settlement / Contri Account Editor */}
+              {editEntryKind !== 'standard' &&
+                editEntryKind !== 'account_transfer' && (
+                <div className="rounded-2xl border-2 border-dashed border-[#B197DC] dark:border-[#5A3E85] bg-[#F8F5FD] dark:bg-[#211B2E] p-3 space-y-2">
+                  <label
+                    htmlFor="edit-tx-settlement-account"
+                    className="inline-flex items-center gap-1.5 text-xs font-bold text-[#5A3E85] dark:text-[#CBB5EE]"
+                  >
+                    <ArrowLeftRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Contri / Settlement account</span>
+                  </label>
+                  {availableSettlementAccounts.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {availableSettlementAccounts.map((acc) => {
+                        const active =
+                          editSettlementAccount.toLowerCase() ===
+                          acc.toLowerCase();
+                        return (
+                          <button
+                            key={acc}
+                            type="button"
+                            onClick={() => setEditSettlementAccount(acc)}
+                            className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition-colors ${
+                              active
+                                ? 'border-[#232925] dark:border-[#B197DC] bg-[#5A3E85] text-[#FFFDF9]'
+                                : 'border-[#DFD7C8] dark:border-[#3A3052] bg-[#FFFDF9] dark:bg-[#161B19] text-[#525B56] dark:text-[#CBB5EE]'
+                            }`}
+                          >
+                            {acc}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <input
+                    id="edit-tx-settlement-account"
+                    type="text"
+                    maxLength={MAX_SETTLEMENT_ACCOUNT_LENGTH}
+                    value={editSettlementAccount}
+                    onChange={(e) => setEditSettlementAccount(e.target.value)}
+                    placeholder="Person or group name (e.g. Rahul, Flatmates)"
+                    required
+                    className="w-full min-h-[38px] rounded-xl border-2 border-[#DFD7C8] dark:border-[#3A3052] bg-[#FFFDF9] dark:bg-[#161B19] px-3 py-1.5 text-xs font-medium text-[#232925] dark:text-[#EDEBE4] focus:border-[#232925] focus:outline-none"
+                  />
+                </div>
+              )}
+
               {/* Edit Date + Payment Method */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div
+                className={`grid grid-cols-1 ${
+                  editEntryKind !== 'account_transfer' ? 'sm:grid-cols-2' : ''
+                } gap-3`}
+              >
                 <div>
                   <div className="flex items-center justify-between">
                     <label
@@ -857,142 +1524,176 @@ export function ExpenseHistory({
                   />
                 </div>
 
+                {editEntryKind !== 'account_transfer' && (
+                  <div>
+                    <span className="block text-xs font-bold text-[#525B56] dark:text-[#9CA8A0]">
+                      Payment method
+                    </span>
+                    {editEntryKind === 'contri_they_paid' ? (
+                      <div className="mt-1.5 flex min-h-[44px] items-center gap-2 rounded-xl border-2 border-[#B197DC] dark:border-[#5A3E85] bg-[#F1ECFA] dark:bg-[#292138] px-3 py-2 text-xs font-bold text-[#5A3E85] dark:text-[#CBB5EE]">
+                        <ArrowLeftRight className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span>Contri (paid on your behalf)</span>
+                      </div>
+                    ) : (
+                      <div className="mt-1.5 grid grid-cols-2 gap-2">
+                        {PAYMENT_METHODS.map((method) => {
+                          const selected = editPaymentMethod === method;
+                          return (
+                            <button
+                              key={method}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() => setEditPaymentMethod(method)}
+                              className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border-2 px-3 py-2 text-sm font-bold transition-colors ${
+                                selected
+                                  ? 'border-[#232925] dark:border-[#74C69D] bg-[#E7F7EE] text-[#1E6B4B] dark:bg-[#1B3529] dark:text-[#8EE0B4]'
+                                  : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#141917] text-[#525B56] dark:text-[#9CA8A0]'
+                              }`}
+                            >
+                              {method === 'Cash' ? (
+                                <Banknote className="h-4 w-4 shrink-0" aria-hidden="true" />
+                              ) : (
+                                <Smartphone className="h-4 w-4 shrink-0" aria-hidden="true" />
+                              )}
+                              <span>{method}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Edit Online Account when Online */}
+              {editEntryKind !== 'account_transfer' &&
+                editEntryKind !== 'contri_they_paid' &&
+                editPaymentMethod === 'Online' && (
+                  <div className="rounded-2xl border-2 border-dashed border-[#C7BDA9] dark:border-[#3A4640] bg-[#FFFBF2] dark:bg-[#161B19] p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="edit-tx-online-account"
+                        className="inline-flex items-center gap-1.5 text-xs font-bold text-[#232925] dark:text-[#EDEBE4]"
+                      >
+                        <Landmark
+                          className="h-3.5 w-3.5 text-[#2C5E8A] dark:text-[#76B0E0]"
+                          aria-hidden="true"
+                        />
+                        <span>Online account (optional)</span>
+                      </label>
+                      {editOnlineAccount && (
+                        <button
+                          type="button"
+                          onClick={() => setEditOnlineAccount('')}
+                          className="text-[11px] font-bold text-[#525B56] dark:text-[#9CA8A0] hover:underline"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+
+                    {availableOnlineAccounts.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {availableOnlineAccounts.map((acc) => {
+                          const active = editOnlineAccount === acc;
+                          return (
+                            <button
+                              key={acc}
+                              type="button"
+                              onClick={() =>
+                                setEditOnlineAccount(active ? '' : acc)
+                              }
+                              className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition-colors ${
+                                active
+                                  ? 'border-[#232925] dark:border-[#76B0E0] bg-[#EAF2FF] text-[#2C5E8A] dark:bg-[#1E2E3E] dark:text-[#98C5EB]'
+                                  : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] text-[#525B56] dark:text-[#9CA8A0]'
+                              }`}
+                            >
+                              {acc}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <input
+                      id="edit-tx-online-account"
+                      type="text"
+                      maxLength={MAX_ONLINE_ACCOUNT_LENGTH}
+                      value={editOnlineAccount}
+                      onChange={(e) => setEditOnlineAccount(e.target.value)}
+                      placeholder="e.g. HDFC UPI, SBI Card (optional)"
+                      className="w-full min-h-[38px] rounded-xl border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-3 py-1.5 text-xs font-medium text-[#232925] dark:text-[#EDEBE4] focus:border-[#232925] focus:outline-none"
+                    />
+                  </div>
+                )}
+
+              {/* Edit Category */}
+              {editEntryKind !== 'account_transfer' && (
                 <div>
                   <span className="block text-xs font-bold text-[#525B56] dark:text-[#9CA8A0]">
-                    Payment method
+                    Category
                   </span>
-                  <div className="mt-1.5 grid grid-cols-2 gap-2">
-                    {PAYMENT_METHODS.map((method) => {
-                      const selected = editPaymentMethod === method;
+                  <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-56 overflow-y-auto pr-1">
+                    {editCategories.map((cat) => {
+                      const selected = editCategory === cat;
+                      const meta = getCategoryMeta(cat);
                       return (
                         <button
-                          key={method}
+                          key={cat}
                           type="button"
                           aria-pressed={selected}
-                          onClick={() => setEditPaymentMethod(method)}
-                          className={`flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border-2 px-3 py-2 text-sm font-bold transition-colors ${
+                          onClick={() => setEditCategory(cat)}
+                          className={`flex min-h-[42px] items-center gap-2 rounded-xl border-2 px-2.5 py-2 text-left text-xs font-bold transition-colors ${
                             selected
-                              ? 'border-[#232925] dark:border-[#74C69D] bg-[#E7F7EE] text-[#1E6B4B] dark:bg-[#1B3529] dark:text-[#8EE0B4]'
-                              : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#141917] text-[#525B56] dark:text-[#9CA8A0]'
+                              ? 'border-[#232925] dark:border-[#74C69D] bg-[#E7F7EE] text-[#1E6B4B] dark:bg-[#1B3529] dark:text-[#B7E4C7]'
+                              : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#141917] text-[#232925] dark:text-[#D5DCD7]'
                           }`}
                         >
-                          {method === 'Cash' ? (
-                            <Banknote className="h-4 w-4 shrink-0" aria-hidden="true" />
-                          ) : (
-                            <Smartphone className="h-4 w-4 shrink-0" aria-hidden="true" />
-                          )}
-                          <span>{method}</span>
+                          <CategoryIcon
+                            category={cat}
+                            className="h-3.5 w-3.5 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">{meta.label}</span>
                         </button>
                       );
                     })}
                   </div>
-                </div>
-              </div>
 
-              {/* Edit Online Account when Online */}
-              {editPaymentMethod === 'Online' && (
-                <div className="rounded-2xl border-2 border-dashed border-[#C7BDA9] dark:border-[#3A4640] bg-[#FFFBF2] dark:bg-[#161B19] p-3 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="edit-tx-online-account"
-                      className="inline-flex items-center gap-1.5 text-xs font-bold text-[#232925] dark:text-[#EDEBE4]"
-                    >
-                      <Landmark
-                        className="h-3.5 w-3.5 text-[#2C5E8A] dark:text-[#76B0E0]"
-                        aria-hidden="true"
-                      />
-                      <span>Online account (optional)</span>
-                    </label>
-                    {editOnlineAccount && (
-                      <button
-                        type="button"
-                        onClick={() => setEditOnlineAccount('')}
-                        className="text-[11px] font-bold text-[#525B56] dark:text-[#9CA8A0] hover:underline"
-                      >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-
-                  {availableOnlineAccounts.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {availableOnlineAccounts.map((acc) => {
-                        const active = editOnlineAccount === acc;
-                        return (
-                          <button
-                            key={acc}
-                            type="button"
-                            onClick={() =>
-                              setEditOnlineAccount(active ? '' : acc)
-                            }
-                            className={`rounded-lg border px-2.5 py-1 text-xs font-bold transition-colors ${
-                              active
-                                ? 'border-[#232925] dark:border-[#76B0E0] bg-[#EAF2FF] text-[#2C5E8A] dark:bg-[#1E2E3E] dark:text-[#98C5EB]'
-                                : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] text-[#525B56] dark:text-[#9CA8A0]'
-                            }`}
-                          >
-                            {acc}
-                          </button>
-                        );
-                      })}
-                    </div>
+                  {editSupportsCustom && (
+                    <input
+                      type="text"
+                      maxLength={MAX_CUSTOM_CATEGORY_LENGTH}
+                      value={editCustomCategory}
+                      onChange={(e) => setEditCustomCategory(e.target.value)}
+                      placeholder="Optional custom label"
+                      aria-label="Optional custom label"
+                      className="mt-2.5 w-full min-h-[42px] rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFFBF2] dark:bg-[#141917] px-3.5 py-2 text-sm text-[#232925] dark:text-[#EDEBE4] focus:outline-none"
+                    />
                   )}
-
-                  <input
-                    id="edit-tx-online-account"
-                    type="text"
-                    maxLength={MAX_ONLINE_ACCOUNT_LENGTH}
-                    value={editOnlineAccount}
-                    onChange={(e) => setEditOnlineAccount(e.target.value)}
-                    placeholder="e.g. HDFC UPI, SBI Card (optional)"
-                    className="w-full min-h-[38px] rounded-xl border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-3 py-1.5 text-xs font-medium text-[#232925] dark:text-[#EDEBE4] focus:border-[#232925] focus:outline-none"
-                  />
                 </div>
               )}
 
-              {/* Edit Category */}
+              {/* Edit Vendor / Sub-Tag */}
               <div>
-                <span className="block text-xs font-bold text-[#525B56] dark:text-[#9CA8A0]">
-                  Category
-                </span>
-                <div className="mt-1.5 grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-56 overflow-y-auto pr-1">
-                  {editCategories.map((cat) => {
-                    const selected = editCategory === cat;
-                    const meta = CATEGORY_META[cat];
-                    return (
-                      <button
-                        key={cat}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => setEditCategory(cat)}
-                        className={`flex min-h-[42px] items-center gap-2 rounded-xl border-2 px-2.5 py-2 text-left text-xs font-bold transition-colors ${
-                          selected
-                            ? 'border-[#232925] dark:border-[#74C69D] bg-[#E7F7EE] text-[#1E6B4B] dark:bg-[#1B3529] dark:text-[#B7E4C7]'
-                            : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#141917] text-[#232925] dark:text-[#D5DCD7]'
-                        }`}
-                      >
-                        <CategoryIcon
-                          category={cat}
-                          className="h-3.5 w-3.5 shrink-0"
-                          aria-hidden="true"
-                        />
-                        <span className="truncate">{meta.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {editSupportsCustom && (
-                  <input
-                    type="text"
-                    maxLength={MAX_CUSTOM_CATEGORY_LENGTH}
-                    value={editCustomCategory}
-                    onChange={(e) => setEditCustomCategory(e.target.value)}
-                    placeholder="Optional custom label"
-                    aria-label="Optional custom label"
-                    className="mt-2.5 w-full min-h-[42px] rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFFBF2] dark:bg-[#141917] px-3.5 py-2 text-sm text-[#232925] dark:text-[#EDEBE4] focus:outline-none"
-                  />
-                )}
+                <label
+                  htmlFor="edit-tx-vendor"
+                  className="block text-xs font-bold text-[#525B56] dark:text-[#9CA8A0]"
+                >
+                  {editType === 'expense'
+                    ? 'Vendor / Where spent (optional)'
+                    : 'Received from / Source (optional)'}
+                </label>
+                <input
+                  id="edit-tx-vendor"
+                  type="text"
+                  maxLength={MAX_VENDOR_LENGTH}
+                  value={editVendor}
+                  onChange={(e) => setEditVendor(e.target.value)}
+                  placeholder="e.g. Zomato, Swiggy, Kirana"
+                  className="mt-1.5 w-full min-h-[42px] rounded-xl border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFFBF2] dark:bg-[#141917] px-3.5 py-2 text-sm text-[#232925] dark:text-[#EDEBE4] focus:outline-none"
+                />
               </div>
 
               {/* Edit Amount */}
@@ -1021,6 +1722,44 @@ export function ExpenseHistory({
                   />
                 </div>
               </div>
+
+              {onSaveCategoryRule && editEntryKind !== 'account_transfer' && (
+                <div className="rounded-xl border border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#161B19] p-3 space-y-2">
+                  <label className="flex items-center gap-2 text-xs font-bold text-[#232925] dark:text-[#EDEBE4] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={saveEditAsRule}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setSaveEditAsRule(checked);
+                        if (checked && !editRuleMatch.trim()) {
+                          setEditRuleMatch(
+                            editOnlineAccount.trim() ||
+                              editVendor.trim() ||
+                              editCustomCategory.trim(),
+                          );
+                        }
+                      }}
+                      className="h-4 w-4 rounded accent-[#1E6B4B]"
+                    />
+                    <span>
+                      Always tag a UPI ID or account as {editCategory} (
+                      {LEDGER_PROFILE_META[editLedgerProfile].label})
+                    </span>
+                  </label>
+                  {saveEditAsRule && (
+                    <input
+                      type="text"
+                      maxLength={MAX_RULE_MATCH_LENGTH}
+                      value={editRuleMatch}
+                      onChange={(e) => setEditRuleMatch(e.target.value)}
+                      placeholder="e.g. zomato@okaxis or HDFC UPI"
+                      aria-label="UPI ID or account pattern to tag"
+                      className="w-full min-h-[38px] rounded-lg border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFFDF9] dark:bg-[#141917] px-3 py-1 text-xs font-medium text-[#232925] dark:text-[#EDEBE4] focus:outline-none"
+                    />
+                  )}
+                </div>
+              )}
 
               {editError && (
                 <div
@@ -1105,7 +1844,12 @@ export function ExpenseHistory({
       {/* Bank Statement CSV Import Modal */}
       {showImportModal && (
         <CsvImportModal
+          ledgerProfile={ledgerProfile}
           onlineAccounts={availableOnlineAccounts}
+          categoryConfigs={categoryConfigs}
+          categoryRules={categoryRules}
+          existingTransactions={allModeTransactions ?? transactions}
+          onSaveCategoryRule={onSaveCategoryRule}
           onImport={handleImportCsv}
           onClose={() => setShowImportModal(false)}
         />

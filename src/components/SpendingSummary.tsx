@@ -1,46 +1,97 @@
-import { Banknote, Smartphone } from 'lucide-react';
+import { Banknote, Smartphone, Store } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useTheme } from '../context/ThemeContext';
-import { formatCompactINR, formatINR } from '../lib/formatters';
 import {
-  CATEGORY_META,
-  EXPENSE_CATEGORIES,
-  INCOME_CATEGORIES,
+  formatCompactINR,
+  formatINR,
+  getEffectivePersonalAmount,
+} from '../lib/formatters';
+import {
+  getCategoryMeta,
+  getEffectiveEntryKind,
+  LEDGER_PROFILE_META,
   type ExpenseRecord,
+  type LedgerProfile,
   type TransactionCategory,
   type TransactionType,
 } from '../types/expense';
 import { CategoryIcon } from './CategoryIcon';
 
 interface SpendingSummaryProps {
+  ledgerProfile: LedgerProfile;
+  periodTitle: string;
+  periodPhrase: string;
   transactions: ExpenseRecord[];
+  expenseCategories?: string[];
+  incomeCategories?: string[];
   totalExpenses: number;
   totalIncome: number;
-  cashExpenses: number;
-  onlineExpenses: number;
-  cashIncome: number;
-  onlineIncome: number;
   loading: boolean;
 }
 
+interface VendorBreakdownRow {
+  vendor: string;
+  amount: number;
+  count: number;
+  percentage: number;
+  isUnspecified: boolean;
+}
+
+function isPersonalAnalyticsEntry(
+  item: ExpenseRecord,
+  viewType: TransactionType,
+): boolean {
+  const kind = getEffectiveEntryKind(item);
+  if (viewType === 'expense') {
+    return (
+      item.type === 'expense' &&
+      (kind === 'standard' || kind === 'contri_they_paid')
+    );
+  }
+  return item.type === 'income' && kind === 'standard';
+}
+
 export function SpendingSummary({
+  ledgerProfile,
+  periodTitle,
+  periodPhrase,
   transactions,
+  expenseCategories,
+  incomeCategories,
   totalExpenses,
   totalIncome,
-  cashExpenses,
-  onlineExpenses,
-  cashIncome,
-  onlineIncome,
   loading,
 }: SpendingSummaryProps) {
   const { theme } = useTheme();
   const [viewType, setViewType] = useState<TransactionType>('expense');
   const [activeCategory, setActiveCategory] =
     useState<TransactionCategory | null>(null);
+  const [vendorCategoryFilter, setVendorCategoryFilter] = useState<
+    'All' | TransactionCategory
+  >('All');
 
+  const profileMeta = LEDGER_PROFILE_META[ledgerProfile];
   const activeTotal = viewType === 'expense' ? totalExpenses : totalIncome;
-  const categoryList: readonly TransactionCategory[] =
-    viewType === 'expense' ? EXPENSE_CATEGORIES : INCOME_CATEGORIES;
+
+  const categoryList = useMemo<TransactionCategory[]>(() => {
+    const base: readonly TransactionCategory[] =
+      viewType === 'expense'
+        ? expenseCategories ?? profileMeta.expenseCategories
+        : incomeCategories ?? profileMeta.incomeCategories;
+    const set = new Set<TransactionCategory>(base);
+    for (const item of transactions) {
+      if (isPersonalAnalyticsEntry(item, viewType)) {
+        set.add(item.category);
+      }
+    }
+    return Array.from(set);
+  }, [
+    profileMeta,
+    expenseCategories,
+    incomeCategories,
+    viewType,
+    transactions,
+  ]);
 
   const summary = useMemo(() => {
     const totals = new Map<TransactionCategory, number>();
@@ -49,8 +100,10 @@ export function SpendingSummary({
     }
 
     for (const item of transactions) {
-      if (item.type !== viewType) continue;
-      totals.set(item.category, (totals.get(item.category) ?? 0) + item.amount);
+      if (!isPersonalAnalyticsEntry(item, viewType)) continue;
+      const amt = getEffectivePersonalAmount(item);
+      if (amt <= 0) continue;
+      totals.set(item.category, (totals.get(item.category) ?? 0) + amt);
     }
 
     const rows = categoryList.map((cat) => {
@@ -64,7 +117,6 @@ export function SpendingSummary({
       };
     });
 
-    // Put active categories first (sorted descending by amount), then unused ones
     const sortedRows = [...rows].sort((a, b) => {
       if (a.amount > 0 && b.amount === 0) return -1;
       if (a.amount === 0 && b.amount > 0) return 1;
@@ -81,6 +133,83 @@ export function SpendingSummary({
     };
   }, [transactions, viewType, categoryList, activeTotal]);
 
+  const activeCategoriesWithAmount = useMemo(
+    () => summary.rows.filter((r) => r.amount > 0).map((r) => r.category),
+    [summary.rows],
+  );
+
+  // Keep selected vendorCategoryFilter valid when switching viewType / period / mode
+  const effectiveVendorCategory: 'All' | TransactionCategory =
+    vendorCategoryFilter !== 'All' &&
+    activeCategoriesWithAmount.includes(vendorCategoryFilter)
+      ? vendorCategoryFilter
+      : 'All';
+
+  const vendorBreakdown = useMemo<{
+    rows: VendorBreakdownRow[];
+    scopeTotal: number;
+  }>(() => {
+    const scoped = transactions.filter((item) => {
+      if (!isPersonalAnalyticsEntry(item, viewType)) return false;
+      if (
+        effectiveVendorCategory !== 'All' &&
+        item.category !== effectiveVendorCategory
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const map = new Map<
+      string,
+      { displayName: string; amount: number; count: number; isUnspecified: boolean }
+    >();
+    let scopeTotal = 0;
+
+    for (const item of scoped) {
+      const amt = getEffectivePersonalAmount(item);
+      if (amt <= 0) continue;
+      scopeTotal += amt;
+      const rawName = (item.vendor ?? item.customCategory ?? '').trim();
+      const isUnspecified = rawName.length === 0;
+      const displayName = isUnspecified ? 'Direct / Unspecified' : rawName;
+      const normKey = isUnspecified
+        ? '__unspecified__'
+        : rawName.toLowerCase();
+
+      const existing = map.get(normKey);
+      if (existing) {
+        existing.amount += amt;
+        existing.count += 1;
+      } else {
+        map.set(normKey, {
+          displayName,
+          amount: amt,
+          count: 1,
+          isUnspecified,
+        });
+      }
+    }
+
+    const rows: VendorBreakdownRow[] = Array.from(map.values())
+      .map((entry) => ({
+        vendor: entry.displayName,
+        amount: entry.amount,
+        count: entry.count,
+        percentage:
+          scopeTotal > 0 ? Math.round((entry.amount / scopeTotal) * 100) : 0,
+        isUnspecified: entry.isUnspecified,
+      }))
+      .sort((a, b) => {
+        if (a.isUnspecified !== b.isUnspecified) {
+          return a.isUnspecified ? 1 : -1;
+        }
+        return b.amount - a.amount;
+      });
+
+    return { rows, scopeTotal };
+  }, [transactions, viewType, effectiveVendorCategory]);
+
   const yTicks = useMemo(() => {
     const maxVal = summary.maxChartAmount;
     if (maxVal <= 0) return [0, 500, 1000];
@@ -95,13 +224,65 @@ export function SpendingSummary({
     ? summary.rows.find((r) => r.category === activeCategory) ?? null
     : null;
 
-  const taggedExpenseTotal = cashExpenses + onlineExpenses;
+  const methodTotals = useMemo(() => {
+    let cashExpenses = 0;
+    let onlineExpenses = 0;
+    let contriExpenses = 0;
+    let cashIncome = 0;
+    let onlineIncome = 0;
+
+    for (const item of transactions) {
+      const amt = getEffectivePersonalAmount(item);
+      if (amt <= 0) continue;
+      const kind = getEffectiveEntryKind(item);
+
+      if (item.type === 'expense') {
+        if (kind === 'contri_they_paid' || item.paymentMethod === 'Contri') {
+          contriExpenses += amt;
+        } else if (item.paymentMethod === 'Cash') {
+          cashExpenses += amt;
+        } else if (item.paymentMethod === 'Online') {
+          onlineExpenses += amt;
+        }
+      } else {
+        if (item.paymentMethod === 'Cash') {
+          cashIncome += amt;
+        } else if (item.paymentMethod === 'Online') {
+          onlineIncome += amt;
+        }
+      }
+    }
+
+    return {
+      cashExpenses: Math.round(cashExpenses * 100) / 100,
+      onlineExpenses: Math.round(onlineExpenses * 100) / 100,
+      contriExpenses: Math.round(contriExpenses * 100) / 100,
+      cashIncome: Math.round(cashIncome * 100) / 100,
+      onlineIncome: Math.round(onlineIncome * 100) / 100,
+    };
+  }, [transactions]);
+
+  const {
+    cashExpenses,
+    onlineExpenses,
+    contriExpenses,
+    cashIncome,
+    onlineIncome,
+  } = methodTotals;
+
+  const taggedExpenseTotal = cashExpenses + onlineExpenses + contriExpenses;
   const cashExpensePct =
     taggedExpenseTotal > 0
       ? Math.round((cashExpenses / taggedExpenseTotal) * 100)
       : 0;
+  const contriExpensePct =
+    taggedExpenseTotal > 0 && contriExpenses > 0
+      ? Math.round((contriExpenses / taggedExpenseTotal) * 100)
+      : 0;
   const onlineExpensePct =
-    taggedExpenseTotal > 0 ? 100 - cashExpensePct : 0;
+    taggedExpenseTotal > 0
+      ? Math.max(0, 100 - cashExpensePct - contriExpensePct)
+      : 0;
 
   const taggedIncomeTotal = cashIncome + onlineIncome;
   const cashIncomePct =
@@ -112,15 +293,22 @@ export function SpendingSummary({
 
   return (
     <section
-      aria-label="Spending and payment analytics"
+      aria-label="Spending and vendor analytics"
       className="cartoon-card rounded-3xl bg-[#FFFDF9] dark:bg-[#1C2220] p-5 sm:p-6 space-y-6"
     >
       {/* Header & Expense/Income Toggle */}
       <div>
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="font-display text-xl font-bold text-[#232925] dark:text-[#EDEBE4]">
-            {viewType === 'expense' ? 'Spending Analytics' : 'Income Analytics'}
-          </h2>
+          <div>
+            <h2 className="font-display text-xl font-bold text-[#232925] dark:text-[#EDEBE4]">
+              {viewType === 'expense'
+                ? `${profileMeta.label} Breakdown`
+                : `${profileMeta.incomeTerm}`}
+            </h2>
+            <p className="text-xs font-medium text-[#525B56] dark:text-[#9CA8A0]">
+              {periodTitle} · Tap any category to inspect vendors
+            </p>
+          </div>
 
           <div
             role="tablist"
@@ -134,6 +322,7 @@ export function SpendingSummary({
               onClick={() => {
                 setViewType('expense');
                 setActiveCategory(null);
+                setVendorCategoryFilter('All');
               }}
               className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
                 viewType === 'expense'
@@ -150,6 +339,7 @@ export function SpendingSummary({
               onClick={() => {
                 setViewType('income');
                 setActiveCategory(null);
+                setVendorCategoryFilter('All');
               }}
               className={`min-h-[34px] rounded-lg px-3 py-1 text-xs font-bold transition-colors whitespace-nowrap ${
                 viewType === 'income'
@@ -162,9 +352,10 @@ export function SpendingSummary({
           </div>
         </div>
 
-        <p className="mt-1 text-xs text-[#525B56] dark:text-[#9CA8A0] font-mono-num">
-          Total {viewType === 'expense' ? 'spent' : 'received'}:{' '}
-          {formatINR(activeTotal)}
+        <p className="mt-1.5 text-xs text-[#525B56] dark:text-[#9CA8A0] font-mono-num">
+          {profileMeta.label}{' '}
+          {viewType === 'expense' ? 'total spent' : 'total received'}{' '}
+          {periodPhrase}: {formatINR(activeTotal)}
         </p>
       </div>
 
@@ -179,15 +370,33 @@ export function SpendingSummary({
         </div>
       ) : (
         <>
-          {/* Category Progress Bars */}
-          <div className="space-y-3">
+          {/* Category Progress Bars (Clickable for Vendor Drilldown) */}
+          <div className="space-y-2.5">
             {summary.rows
               .filter((row) => row.amount > 0 || activeTotal === 0)
               .slice(0, activeTotal === 0 ? 5 : summary.rows.length)
               .map((row) => {
-                const meta = CATEGORY_META[row.category];
+                const meta = getCategoryMeta(row.category);
+                const isDrillActive = effectiveVendorCategory === row.category;
+                const clickable = row.amount > 0;
                 return (
-                  <div key={row.category} className="space-y-1.5">
+                  <button
+                    key={row.category}
+                    type="button"
+                    disabled={!clickable}
+                    onClick={() =>
+                      setVendorCategoryFilter((prev) =>
+                        prev === row.category ? 'All' : row.category,
+                      )
+                    }
+                    className={`w-full text-left space-y-1.5 rounded-2xl p-2 -mx-2 transition-colors ${
+                      isDrillActive
+                        ? 'bg-[#E7F7EE]/80 dark:bg-[#192D23]'
+                        : clickable
+                          ? 'hover:bg-[#FFF3D6]/60 dark:hover:bg-[#222B27]'
+                          : ''
+                    }`}
+                  >
                     <div className="flex items-center justify-between gap-2 text-sm">
                       <div className="flex items-center gap-2 min-w-0">
                         <span
@@ -220,7 +429,7 @@ export function SpendingSummary({
                         style={{ width: `${row.percentage}%` }}
                       />
                     </div>
-                  </div>
+                  </button>
                 );
               })}
 
@@ -229,9 +438,120 @@ export function SpendingSummary({
                 <p className="pt-1 text-xs text-[#525B56] dark:text-[#9CA8A0]">
                   {summary.rows.filter((r) => r.amount === 0).length} other{' '}
                   {viewType === 'expense' ? 'expense' : 'income'} categories
-                  have ₹0 this month.
+                  have ₹0 {periodPhrase}.
                 </p>
               )}
+          </div>
+
+          {/* Vendor / Sub-Tag Drilldown */}
+          <div className="pt-5 border-t-2 border-dashed border-[#DFD7C8] dark:border-[#2F3A35] space-y-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Store
+                  className="h-4 w-4 text-[#1E6B4B] dark:text-[#74C69D] shrink-0"
+                  aria-hidden="true"
+                />
+                <h3 className="text-sm font-bold text-[#232925] dark:text-[#EDEBE4]">
+                  {effectiveVendorCategory === 'All'
+                    ? viewType === 'expense'
+                      ? 'Where You Spent (By Vendor)'
+                      : 'Received From (By Source)'
+                    : `${getCategoryMeta(effectiveVendorCategory).label} · Vendor Breakdown`}
+                </h3>
+              </div>
+
+              <span className="font-mono-num text-xs font-bold text-[#525B56] dark:text-[#9CA8A0]">
+                {formatINR(vendorBreakdown.scopeTotal)}
+              </span>
+            </div>
+
+            {activeCategoriesWithAmount.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setVendorCategoryFilter('All')}
+                  className={`min-h-[32px] rounded-xl border-2 px-2.5 py-1 text-xs font-bold transition-colors ${
+                    effectiveVendorCategory === 'All'
+                      ? 'border-[#232925] dark:border-[#74C69D] bg-[#1E6B4B] text-[#FFFDF9] dark:bg-[#2E7D5B]'
+                      : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#161B19] text-[#525B56] dark:text-[#9CA8A0] hover:bg-[#FFF3D6] dark:hover:bg-[#222B27]'
+                  }`}
+                >
+                  All
+                </button>
+                {activeCategoriesWithAmount.map((cat) => {
+                  const selected = effectiveVendorCategory === cat;
+                  return (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() =>
+                        setVendorCategoryFilter(selected ? 'All' : cat)
+                      }
+                      className={`min-h-[32px] rounded-xl border-2 px-2.5 py-1 text-xs font-bold transition-colors ${
+                        selected
+                          ? 'border-[#232925] dark:border-[#74C69D] bg-[#1E6B4B] text-[#FFFDF9] dark:bg-[#2E7D5B]'
+                          : 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#161B19] text-[#525B56] dark:text-[#9CA8A0] hover:bg-[#FFF3D6] dark:hover:bg-[#222B27]'
+                      }`}
+                    >
+                      {getCategoryMeta(cat).shortLabel}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {vendorBreakdown.rows.length === 0 ? (
+              <div className="rounded-2xl border-2 border-dashed border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#161B19] px-4 py-6 text-center text-xs font-medium text-[#525B56] dark:text-[#9CA8A0]">
+                Add a vendor name (like Zomato, Swiggy, or Kirana) when
+                recording entries to see exactly where your money goes.
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {vendorBreakdown.rows.map((vRow) => (
+                  <div
+                    key={vRow.vendor}
+                    className="rounded-xl border border-[#EDE7DB] dark:border-[#2C3631] bg-[#FFFBF2] dark:bg-[#161B19] px-3.5 py-2.5 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs sm:text-sm">
+                      <div className="min-w-0">
+                        <span
+                          className={`font-bold truncate block ${
+                            vRow.isUnspecified
+                              ? 'text-[#525B56] dark:text-[#9CA8A0]'
+                              : 'text-[#232925] dark:text-[#EDEBE4]'
+                          }`}
+                        >
+                          {vRow.vendor}
+                        </span>
+                        <span className="text-[11px] text-[#525B56] dark:text-[#9CA8A0] tabular-nums">
+                          {vRow.count} {vRow.count === 1 ? 'entry' : 'entries'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-baseline gap-2 shrink-0">
+                        <span className="font-mono-num font-bold text-[#232925] dark:text-[#EDEBE4]">
+                          {formatINR(vRow.amount)}
+                        </span>
+                        <span className="w-9 text-right font-mono-num text-xs font-medium text-[#525B56] dark:text-[#9CA8A0]">
+                          {vRow.percentage}%
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-[#EFE6D2] dark:bg-[#242E28]">
+                      <div
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          vRow.isUnspecified
+                            ? 'bg-[#8E9691] dark:bg-[#626E67]'
+                            : 'bg-[#2C5E8A] dark:bg-[#76B0E0]'
+                        }`}
+                        style={{ width: `${vRow.percentage}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Bar Chart Comparison */}
@@ -243,7 +563,7 @@ export function SpendingSummary({
               <span className="text-xs font-medium text-[#525B56] dark:text-[#9CA8A0] tabular-nums truncate max-w-[200px]">
                 {focusedRow
                   ? `${focusedRow.category}: ${formatINR(focusedRow.amount)} (${focusedRow.percentage}%)`
-                  : 'Tap or hover a bar'}
+                  : 'Tap a bar to filter vendors'}
               </span>
             </div>
 
@@ -276,7 +596,7 @@ export function SpendingSummary({
                     }}
                   >
                     {summary.chartRows.map((row) => {
-                      const meta = CATEGORY_META[row.category];
+                      const meta = getCategoryMeta(row.category);
                       const heightPct = Math.max(
                         6,
                         Math.min(100, (row.amount / chartCeiling) * 100),
@@ -291,11 +611,14 @@ export function SpendingSummary({
                           onMouseLeave={() => setActiveCategory(null)}
                           onFocus={() => setActiveCategory(row.category)}
                           onBlur={() => setActiveCategory(null)}
-                          onClick={() =>
+                          onClick={() => {
                             setActiveCategory((prev) =>
                               prev === row.category ? null : row.category,
-                            )
-                          }
+                            );
+                            setVendorCategoryFilter((prev) =>
+                              prev === row.category ? 'All' : row.category,
+                            );
+                          }}
                           aria-label={`${meta.label}: ${formatINR(row.amount)} (${row.percentage}%)`}
                           className="group relative flex h-full flex-col items-center justify-end focus:outline-none"
                         >
@@ -349,7 +672,7 @@ export function SpendingSummary({
                 </span>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex items-center gap-1.5">
                   <Banknote
                     className="h-3.5 w-3.5 text-[#1E6B4B] dark:text-[#74C69D] shrink-0"
@@ -366,7 +689,7 @@ export function SpendingSummary({
                   </span>
                 </div>
 
-                <div className="flex items-center gap-1.5 justify-end">
+                <div className="flex items-center gap-1.5">
                   <Smartphone
                     className="h-3.5 w-3.5 text-[#2C5E8A] dark:text-[#76B0E0] shrink-0"
                     aria-hidden="true"
@@ -381,6 +704,20 @@ export function SpendingSummary({
                     ({onlineExpensePct}%)
                   </span>
                 </div>
+
+                {contriExpenses > 0 && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[#5A3E85] dark:text-[#CBB5EE] font-bold">
+                      Contri:
+                    </span>
+                    <span className="font-mono-num font-bold text-[#232925] dark:text-[#EDEBE4]">
+                      {formatINR(contriExpenses)}
+                    </span>
+                    <span className="text-[#6E5320] dark:text-[#C4B48C] tabular-nums">
+                      ({contriExpensePct}%)
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="flex h-2.5 w-full overflow-hidden rounded-full border border-[#232925]/30 dark:border-[#3A4640] bg-[#F4E4BC] dark:bg-[#26302A]">
@@ -394,6 +731,12 @@ export function SpendingSummary({
                       className="h-full bg-[#2C5E8A] dark:bg-[#76B0E0] transition-all duration-300"
                       style={{ width: `${onlineExpensePct}%` }}
                     />
+                    {contriExpenses > 0 && (
+                      <div
+                        className="h-full bg-[#6D4C9E] dark:bg-[#B197DC] transition-all duration-300"
+                        style={{ width: `${contriExpensePct}%` }}
+                      />
+                    )}
                   </>
                 )}
               </div>

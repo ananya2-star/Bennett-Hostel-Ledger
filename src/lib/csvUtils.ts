@@ -1,18 +1,31 @@
 import {
+  extractSuggestedVendor,
+  findMatchingCategoryRule,
+} from './categoryRules';
+import {
   DATE_REGEX,
   formatDisplayDate,
+  getDefaultCategoryForConfig,
+  getEffectiveCategories,
+  getTransferSummaryLabel,
   isValidCategoryForType,
+  isValidLedgerProfile,
   isValidPaymentMethod,
   isValidTransactionType,
   MAX_AMOUNT,
   MAX_CUSTOM_CATEGORY_LENGTH,
   sanitizeAmount,
   sanitizeCustomCategory,
+  sanitizeVendor,
 } from './formatters';
 import {
-  EXPENSE_CATEGORIES,
-  INCOME_CATEGORIES,
+  getEffectiveEntryKind,
+  LEDGER_PROFILE_META,
+  type CategoryConfigRecord,
+  type CategoryRuleRecord,
+  type EntryKind,
   type ExpenseRecord,
+  type LedgerProfile,
   type PaymentMethod,
   type TransactionCategory,
   type TransactionType,
@@ -31,7 +44,8 @@ function sanitizeCsvCell(value: string): string {
 
 export function exportTransactionsToCsv(
   transactions: ExpenseRecord[],
-  monthKey: string,
+  periodSlug: string,
+  ledgerProfile?: LedgerProfile,
 ): { csvContent: string; filename: string } {
   const sorted = transactions.slice().sort((a, b) => {
     const dateDiff = b.date.localeCompare(a.date);
@@ -41,34 +55,71 @@ export function exportTransactionsToCsv(
     return bMs - aMs;
   });
 
+  const ENTRY_KIND_LABELS: Record<EntryKind, string> = {
+    standard: 'Standard',
+    contri_they_paid: 'Contri (Paid by them)',
+    contri_i_paid: 'Contri (Paid for them)',
+    settlement_paid: 'Settlement Paid',
+    settlement_received: 'Settlement Received',
+    account_transfer: 'Account Transfer',
+  };
+
   const headers = [
     'Date',
+    'Ledger Mode',
+    'Entry Kind',
+    'Settlement / Transfer Route',
     'Type',
     'Category',
+    'Vendor',
     'Custom Label',
     'Payment Method',
     'Online Account',
     'Amount (INR)',
+    'Cut Offset (INR)',
   ];
 
   const rows = sorted.map((item) => {
     const formattedAmount = Number.isInteger(item.amount)
       ? String(item.amount)
       : item.amount.toFixed(2);
+    const kind = getEffectiveEntryKind(item);
+    const routeOrSettlement =
+      kind === 'account_transfer'
+        ? getTransferSummaryLabel(item)
+        : (item.settlementAccount ?? '');
+    const cutStr =
+      typeof item.cutOffsetAmount === 'number' && item.cutOffsetAmount > 0
+        ? Number.isInteger(item.cutOffsetAmount)
+          ? String(item.cutOffsetAmount)
+          : item.cutOffsetAmount.toFixed(2)
+        : '';
 
     return [
       sanitizeCsvCell(formatDisplayDate(item.date)),
-      sanitizeCsvCell(item.type === 'income' ? 'Income' : 'Expense'),
+      sanitizeCsvCell(LEDGER_PROFILE_META[item.ledgerProfile].label),
+      sanitizeCsvCell(ENTRY_KIND_LABELS[kind]),
+      sanitizeCsvCell(routeOrSettlement),
+      sanitizeCsvCell(
+        kind === 'account_transfer'
+          ? 'Transfer'
+          : item.type === 'income'
+            ? 'Income'
+            : 'Expense',
+      ),
       sanitizeCsvCell(item.category),
+      sanitizeCsvCell(item.vendor ?? ''),
       sanitizeCsvCell(item.customCategory ?? ''),
       sanitizeCsvCell(item.paymentMethod ?? 'Not set'),
       sanitizeCsvCell(item.onlineAccount ?? ''),
       formattedAmount,
+      cutStr,
     ].join(',');
   });
 
   const csvContent = `\uFEFF${[headers.join(','), ...rows].join('\r\n')}`;
-  const filename = `personal-ledger-${monthKey}.csv`;
+  const suffix = ledgerProfile ? `-${ledgerProfile}` : '';
+  const filename = `personal-ledger${suffix}-${periodSlug}.csv`;
   return { csvContent, filename };
 }
 
@@ -190,10 +241,8 @@ export function parseBankDateToIso(raw: string): string | null {
   const trimmed = raw.trim().replace(/^'+/, '');
   if (!trimmed) return null;
 
-  // Strip optional trailing time portion (e.g. "05/03/2026 14:30:00" or "2026-03-05T14:30:00")
   const dateOnly = trimmed.split(/[T\s]+(?=\d{1,2}:\d{2})/)[0].trim();
 
-  // YYYY-MM-DD or YYYY/MM/DD
   const isoMatch = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/.exec(dateOnly);
   if (isoMatch) {
     return buildVerifiedIsoDate(
@@ -203,7 +252,6 @@ export function parseBankDateToIso(raw: string): string | null {
     );
   }
 
-  // DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, DD/MM/YY
   const dmyMatch = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/.exec(dateOnly);
   if (dmyMatch) {
     const p1 = Number(dmyMatch[1]);
@@ -212,14 +260,12 @@ export function parseBankDateToIso(raw: string): string | null {
     if (dmyMatch[3].length === 2) {
       year += year >= 70 ? 1900 : 2000;
     }
-    // Indian bank statements are DD/MM/YYYY; fall back to MM/DD if p2 > 12 and p1 <= 12
     if (p2 > 12 && p1 <= 12) {
       return buildVerifiedIsoDate(year, p1, p2);
     }
     return buildVerifiedIsoDate(year, p2, p1);
   }
 
-  // DD MMM YYYY or DD-MMM-YY or DD MMM YY
   const dMonYMatch = /^(\d{1,2})[\s-]+([A-Za-z]{3,9})[\s-]+(\d{2,4})$/.exec(
     dateOnly,
   );
@@ -247,26 +293,26 @@ function parseMonetaryCell(raw: string): {
   }
 
   let signHint: 'expense' | 'income' | null = null;
-  if (/\bdr\b/i.test(cleaned)) signHint = 'expense';
-  else if (/\bcr\b/i.test(cleaned)) signHint = 'income';
+  if (/(?:\b|\d)(dr|debit)\b/i.test(cleaned)) signHint = 'income';
+  else if (/(?:\b|\d)(cr|credit)\b/i.test(cleaned)) signHint = 'expense';
 
   let numericStr = cleaned
     .replace(/₹|rs\.?|inr/gi, '')
-    .replace(/\b(dr|cr)\b/gi, '')
+    .replace(/\b(dr|cr|debit|credit)\b/gi, '')
+    .replace(/(?<=\d)(dr|cr)\b/gi, '')
     .replace(/,/g, '')
     .replace(/\s+/g, '');
 
-  // Parentheses like (500.00) denote negative/debit
   if (/^\(.+\)$/.test(numericStr)) {
-    signHint = 'expense';
+    if (signHint === null) signHint = 'expense';
     numericStr = numericStr.slice(1, -1);
   }
 
   if (numericStr.startsWith('-')) {
-    signHint = 'expense';
+    if (signHint === null) signHint = 'expense';
     numericStr = numericStr.slice(1);
   } else if (numericStr.startsWith('+')) {
-    signHint = 'income';
+    if (signHint === null) signHint = 'income';
     numericStr = numericStr.slice(1);
   }
 
@@ -291,12 +337,14 @@ function normalizeHeader(cell: string): string {
 interface ColumnMapping {
   headerRowIndex: number;
   dateIdx: number;
+  ledgerProfileIdx: number;
   descIdx: number;
   debitIdx: number;
   creditIdx: number;
   amountIdx: number;
   typeIdx: number;
   categoryIdx: number;
+  vendorIdx: number;
   customLabelIdx: number;
   paymentMethodIdx: number;
   onlineAccountIdx: number;
@@ -343,6 +391,11 @@ function detectColumnMapping(rows: string[][]): ColumnMapping | null {
       debitIdx !== -1 || creditIdx !== -1 || amountIdx !== -1;
 
     if (dateIdx !== -1 && hasAmountColumns) {
+      const ledgerProfileIdx = findColumnIndex(norm, [
+        /^ledger mode$/,
+        /^ledger profile$/,
+        /^profile$/,
+      ]);
       const descIdx = findColumnIndex(norm, [
         /^(narration|description|particulars|remarks|details|merchant)$/,
         /\b(narration|description|particulars|details|remarks|merchant)\b/,
@@ -352,6 +405,13 @@ function detectColumnMapping(rows: string[][]): ColumnMapping | null {
         /\b(dr\s*cr|cr\s*dr)\b/,
       ]);
       const categoryIdx = findColumnIndex(norm, [/^category$/]);
+      const vendorIdx = findColumnIndex(norm, [
+        /^vendor$/,
+        /^merchant$/,
+        /^payee$/,
+        /^sub\s*tag$/,
+        /^store$/,
+      ]);
       const customLabelIdx = findColumnIndex(norm, [
         /^custom label$/,
         /^label$/,
@@ -371,12 +431,14 @@ function detectColumnMapping(rows: string[][]): ColumnMapping | null {
       return {
         headerRowIndex: i,
         dateIdx,
+        ledgerProfileIdx,
         descIdx,
         debitIdx,
         creditIdx,
         amountIdx,
         typeIdx,
         categoryIdx,
+        vendorIdx,
         customLabelIdx,
         paymentMethodIdx,
         onlineAccountIdx,
@@ -405,10 +467,19 @@ export function inferCategoryFromNarration(
     if (/(salary|payroll|wages)/.test(lower)) {
       return 'Salary';
     }
-    if (/(invoice|client|sales|stripe|razorpay|settlement|merchant)/.test(lower)) {
-      return 'Business Revenue';
+    if (/(bonus|commission|incentive)/.test(lower)) {
+      return 'Bonus & Commission';
     }
-    if (/(freelance|consulting|retainer|gig|payout)/.test(lower)) {
+    if (/(retainer|milestone)/.test(lower)) {
+      return 'Client Retainer';
+    }
+    if (/(sale|pos settlement|storefront)/.test(lower)) {
+      return 'Sales';
+    }
+    if (/(invoice|client|stripe|razorpay|settlement|merchant|business)/.test(lower)) {
+      return 'Business Income';
+    }
+    if (/(freelance|consulting|gig|payout)/.test(lower)) {
       return 'Freelance & Consulting';
     }
     if (/(dividend|interest|rent received|rental)/.test(lower)) {
@@ -455,6 +526,13 @@ export function inferCategoryFromNarration(
     return 'Hostel';
   }
   if (
+    /(plumber|electrician|carpenter|repair|appliance|maid|housekeeping|cleaning)/.test(
+      lower,
+    )
+  ) {
+    return 'Home & Maintenance';
+  }
+  if (
     /(electricity|bescom|tata power|water bill|gas|indane|bharatgas|jiofiber|airtel|wifi|broadband|recharge|postpaid|utility)/.test(
       lower,
     )
@@ -476,8 +554,17 @@ export function inferCategoryFromNarration(
   if (/(udemy|coursera|tuition|school|college|exam|course|coaching)/.test(lower)) {
     return 'Education & Learning';
   }
+  if (/(wholesale|inventory|stock|purchase|supplier|raw material)/.test(lower)) {
+    return 'Purchase';
+  }
+  if (/(payroll|contractor|staff|salary paid|freelancer)/.test(lower)) {
+    return 'Payroll & Contractors';
+  }
+  if (/(google ads|meta ads|facebook ads|marketing|campaign|promo)/.test(lower)) {
+    return 'Marketing & Ads';
+  }
   if (
-    /(aws|gcp|azure|cloud|vendor|inventory|supplier|office|workspace|figma|notion|slack|hosting|domain|marketing|ads)/.test(
+    /(aws|gcp|azure|cloud|vendor|office|workspace|figma|notion|slack|hosting|domain)/.test(
       lower,
     )
   ) {
@@ -538,14 +625,17 @@ export function inferCategoryFromNarration(
 export interface ParsedCsvRow {
   rowId: string;
   selected: boolean;
+  ledgerProfile: LedgerProfile;
   date: string;
   type: TransactionType;
   paymentMethod: PaymentMethod;
   onlineAccount?: string;
   category: TransactionCategory;
+  vendor: string;
   customCategory: string;
   amount: number;
   narration: string;
+  matchedRuleMatch?: string;
 }
 
 export interface BankCsvParseResult {
@@ -553,7 +643,42 @@ export interface BankCsvParseResult {
   skippedRows: number;
 }
 
-export function parseBankStatementCsv(csvText: string): BankCsvParseResult {
+export function applyCategoryRulesToRows(
+  rows: ParsedCsvRow[],
+  categoryRules: CategoryRuleRecord[],
+): ParsedCsvRow[] {
+  if (categoryRules.length === 0) return rows;
+  return rows.map((row) => {
+    const matched = findMatchingCategoryRule(categoryRules, row.type, {
+      narration: row.narration,
+      onlineAccount: row.onlineAccount,
+      customCategory: row.customCategory,
+    });
+    if (!matched) return row;
+
+    const nextCustom = matched.customCategory
+      ? matched.customCategory
+      : matched.category === 'Others' || matched.category === 'Other Income'
+        ? row.customCategory
+        : '';
+
+    return {
+      ...row,
+      ledgerProfile: matched.ledgerProfile,
+      category: matched.category,
+      vendor: matched.vendor ?? row.vendor,
+      customCategory: nextCustom,
+      matchedRuleMatch: matched.matchValue,
+    };
+  });
+}
+
+export function parseBankStatementCsv(
+  csvText: string,
+  defaultLedgerProfile: LedgerProfile = 'student',
+  categoryRules: CategoryRuleRecord[] = [],
+  categoryConfigs: Partial<Record<LedgerProfile, CategoryConfigRecord>> = {},
+): BankCsvParseResult {
   const rawRows = parseCsvRows(csvText);
   if (rawRows.length < 2) {
     throw new Error(
@@ -583,10 +708,19 @@ export function parseBankStatementCsv(csvText: string): BankCsvParseResult {
     const narration =
       mapping.descIdx !== -1 ? (cols[mapping.descIdx] ?? '') : '';
 
-    // Skip closing/opening balance summary rows
     if (/^(opening|closing)\s+balance\b/i.test(narration.trim())) {
       skippedRows += 1;
       continue;
+    }
+
+    let ledgerProfile: LedgerProfile = defaultLedgerProfile;
+    if (mapping.ledgerProfileIdx !== -1) {
+      const rawProfile = (cols[mapping.ledgerProfileIdx] ?? '')
+        .trim()
+        .toLowerCase();
+      if (isValidLedgerProfile(rawProfile)) {
+        ledgerProfile = rawProfile;
+      }
     }
 
     let txType: TransactionType = 'expense';
@@ -605,26 +739,27 @@ export function parseBankStatementCsv(csvText: string): BankCsvParseResult {
     const creditParsed = parseMonetaryCell(creditCell);
 
     if (debitParsed.amount !== null && creditParsed.amount === null) {
-      txType = 'expense';
+      txType = 'income';
       amount = debitParsed.amount;
     } else if (creditParsed.amount !== null && debitParsed.amount === null) {
-      txType = 'income';
+      txType = 'expense';
       amount = creditParsed.amount;
     } else if (amountCell) {
       const amtParsed = parseMonetaryCell(amountCell);
       amount = amtParsed.amount;
       const typeLower = typeCell.toLowerCase().trim();
+      const typeNorm = typeLower.replace(/[^a-z]/g, '');
       if (
-        typeLower === 'income' ||
-        typeLower === 'cr' ||
-        typeLower === 'credit' ||
+        typeNorm === 'income' ||
+        typeNorm === 'dr' ||
+        typeNorm === 'debit' ||
         amtParsed.signHint === 'income'
       ) {
         txType = 'income';
       } else if (
-        typeLower === 'expense' ||
-        typeLower === 'dr' ||
-        typeLower === 'debit' ||
+        typeNorm === 'expense' ||
+        typeNorm === 'cr' ||
+        typeNorm === 'credit' ||
         amtParsed.signHint === 'expense'
       ) {
         txType = 'expense';
@@ -639,7 +774,6 @@ export function parseBankStatementCsv(csvText: string): BankCsvParseResult {
       continue;
     }
 
-    // Payment method detection
     let paymentMethod: PaymentMethod = 'Online';
     if (mapping.paymentMethodIdx !== -1) {
       const rawMethod = (cols[mapping.paymentMethodIdx] ?? '').trim();
@@ -652,24 +786,50 @@ export function parseBankStatementCsv(csvText: string): BankCsvParseResult {
       paymentMethod = 'Cash';
     }
 
-    // Category detection (explicit CSV column first, then smart narration match)
+    const effectiveCategories = getEffectiveCategories(
+      ledgerProfile,
+      txType,
+      categoryConfigs[ledgerProfile],
+    );
+
     let category: TransactionCategory | null = null;
     if (mapping.categoryIdx !== -1) {
       const rawCat = (cols[mapping.categoryIdx] ?? '').trim();
-      if (isValidCategoryForType(txType, rawCat)) {
-        category = rawCat;
-      } else {
-        const list =
-          txType === 'expense' ? EXPENSE_CATEGORIES : INCOME_CATEGORIES;
-        const matched = list.find(
-          (c) => c.toLowerCase() === rawCat.toLowerCase(),
-        );
-        if (matched) category = matched;
+      const modeMatch = effectiveCategories.find(
+        (c) => c.toLowerCase() === rawCat.toLowerCase(),
+      );
+      if (modeMatch) {
+        category = modeMatch;
+      } else if (isValidCategoryForType(txType, rawCat)) {
+        // Keep custom label note if category belongs to a different mode
+        category = effectiveCategories.includes(
+          txType === 'expense' ? 'Others' : 'Other Income',
+        )
+          ? txType === 'expense'
+            ? 'Others'
+            : 'Other Income'
+          : getDefaultCategoryForConfig(
+              ledgerProfile,
+              txType,
+              categoryConfigs[ledgerProfile],
+            );
       }
     }
 
     if (!category) {
-      category = inferCategoryFromNarration(txType, narration);
+      const inferred = inferCategoryFromNarration(txType, narration);
+      if (effectiveCategories.includes(inferred)) {
+        category = inferred;
+      } else {
+        const fallbackOther = txType === 'expense' ? 'Others' : 'Other Income';
+        category = effectiveCategories.includes(fallbackOther)
+          ? fallbackOther
+          : getDefaultCategoryForConfig(
+              ledgerProfile,
+              txType,
+              categoryConfigs[ledgerProfile],
+            );
+      }
     }
 
     const explicitCustom =
@@ -686,22 +846,53 @@ export function parseBankStatementCsv(csvText: string): BankCsvParseResult {
         ) ?? '';
     }
 
+    const explicitVendor =
+      mapping.vendorIdx !== -1
+        ? sanitizeVendor(cols[mapping.vendorIdx] ?? '')
+        : undefined;
+    let vendor = explicitVendor ?? extractSuggestedVendor(narration);
+
     const onlineAccount =
       paymentMethod === 'Online' && mapping.onlineAccountIdx !== -1
         ? (cols[mapping.onlineAccountIdx] ?? '').trim().slice(0, 30) || undefined
         : undefined;
 
+    const matchedRule = findMatchingCategoryRule(categoryRules, txType, {
+      narration,
+      onlineAccount,
+      customCategory,
+    });
+
+    if (matchedRule) {
+      ledgerProfile = matchedRule.ledgerProfile;
+      category = matchedRule.category;
+      if (matchedRule.vendor) {
+        vendor = matchedRule.vendor;
+      }
+      if (matchedRule.customCategory) {
+        customCategory = matchedRule.customCategory;
+      } else if (
+        matchedRule.category !== 'Others' &&
+        matchedRule.category !== 'Other Income'
+      ) {
+        customCategory = '';
+      }
+    }
+
     parsedRows.push({
       rowId: `csv-row-${i}-${isoDate}`,
       selected: true,
+      ledgerProfile,
       date: isoDate,
       type: txType,
       paymentMethod,
       onlineAccount,
       category,
+      vendor,
       customCategory,
       amount: cleanAmount,
-      narration: narration || `${txType === 'income' ? 'Credit' : 'Debit'} (${rawDate})`,
+      narration: narration || `${txType === 'income' ? 'Dr' : 'Cr'} (${rawDate})`,
+      matchedRuleMatch: matchedRule?.matchValue,
     });
   }
 

@@ -1,5 +1,7 @@
 import {
+  deleteUser,
   onAuthStateChanged,
+  reauthenticateWithPopup,
   signInWithPopup,
   signOut as firebaseSignOut,
   type User,
@@ -13,7 +15,10 @@ import {
   type ReactNode,
 } from 'react';
 import { auth, googleProvider } from '../firebase';
-import { ensureUserProfile } from '../services/expenseService';
+import {
+  deleteAllUserData,
+  ensureUserProfile,
+} from '../services/expenseService';
 import type { UserPreferences } from '../types/expense';
 
 interface AuthContextValue {
@@ -24,6 +29,7 @@ interface AuthContextValue {
   authError: string | null;
   signInWithGoogle: () => Promise<void>;
   signOut: () => Promise<void>;
+  deleteAccount: () => Promise<void>;
   clearAuthError: () => void;
 }
 
@@ -56,7 +62,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setAuthError(
               err instanceof Error
                 ? err.message
-                : 'Unable to initialize your student profile.',
+                : 'Unable to initialize your profile.',
             );
           }
         }
@@ -109,6 +115,93 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const deleteAccount = useCallback(async () => {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('No signed-in account found.');
+    }
+
+    setAuthError(null);
+
+    const lastSignInMs = currentUser.metadata?.lastSignInTime
+      ? new Date(currentUser.metadata.lastSignInTime).getTime()
+      : 0;
+    const needsFreshSignIn =
+      !Number.isFinite(lastSignInMs) ||
+      Date.now() - lastSignInMs > 4 * 60 * 1000;
+
+    const reauthenticate = async () => {
+      try {
+        await reauthenticateWithPopup(currentUser, googleProvider);
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code === 'auth/popup-closed-by-user') {
+          throw new Error(
+            'Verification popup was closed. Account deletion was cancelled.',
+          );
+        }
+        if (code === 'auth/popup-blocked') {
+          throw new Error(
+            'Pop-up was blocked by your browser. Allow pop-ups and try again to verify account deletion.',
+          );
+        }
+        if (code === 'auth/user-mismatch') {
+          throw new Error(
+            `Please verify with the same Google account (${currentUser.email ?? 'signed-in account'}) to delete it.`,
+          );
+        }
+        throw err instanceof Error
+          ? err
+          : new Error('Unable to re-verify your Google session.');
+      }
+    };
+
+    if (needsFreshSignIn) {
+      await reauthenticate();
+    }
+
+    // Pause active Firestore listeners before deleting subcollections and /users/{uid}
+    setProfileReady(false);
+    let dataDeleted = false;
+    try {
+      await deleteAllUserData(currentUser.uid);
+      dataDeleted = true;
+
+      try {
+        window.localStorage.removeItem('personal_ledger_device_alerts');
+      } catch {
+        // Ignore storage errors
+      }
+
+      try {
+        await deleteUser(currentUser);
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        if (code === 'auth/requires-recent-login') {
+          await reauthenticate();
+          await deleteUser(currentUser);
+        } else {
+          throw err;
+        }
+      }
+    } catch (err) {
+      if (auth.currentUser) {
+        if (dataDeleted) {
+          try {
+            const prefs = await ensureUserProfile(auth.currentUser);
+            setUserPreferences(prefs);
+          } catch {
+            // Non-blocking fallback
+          }
+        }
+        setProfileReady(true);
+      }
+      throw err instanceof Error
+        ? err
+        : new Error('Unable to delete account right now.');
+    }
+  }, []);
+
   const clearAuthError = useCallback(() => setAuthError(null), []);
 
   return (
@@ -121,6 +214,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authError,
         signInWithGoogle,
         signOut,
+        deleteAccount,
         clearAuthError,
       }}
     >

@@ -54,6 +54,14 @@
           "type": "array",
           "description": "List of up to 10 online account labels configured by the user."
         },
+        "settlementAccounts": {
+          "type": "array",
+          "description": "List of up to 20 saved Contri / Settlement account or contact labels."
+        },
+        "onlineAccountMinBalances": {
+          "type": "object",
+          "description": "Optional map of bank/online account name (or __primary__) to minimum balance threshold in INR."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",
@@ -69,7 +77,7 @@
     },
     "Expense": {
       "title": "Expense",
-      "description": "A daily financial transaction (expense or income) recorded in Personal Ledger.",
+      "description": "A daily financial transaction (expense or income) recorded in Personal Ledger, scoped to a ledger profile.",
       "type": "object",
       "properties": {
         "userId": {
@@ -79,19 +87,71 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "ledgerProfile": {
+          "type": "string",
+          "description": "Isolated ledger profile to which this transaction belongs.",
+          "enum": ["student", "professional", "household", "business"]
+        },
+        "recurringId": {
+          "type": "string",
+          "description": "Optional ID of the RecurringTransaction rule that auto-posted this entry.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "type": {
           "type": "string",
           "description": "Transaction direction: money spent or money received.",
           "enum": ["expense", "income"]
         },
+        "entryKind": {
+          "type": "string",
+          "description": "Optional classification for standard, Contri / Settlement, or self account transfer entries.",
+          "enum": [
+            "standard",
+            "contri_they_paid",
+            "contri_i_paid",
+            "settlement_paid",
+            "settlement_received",
+            "account_transfer"
+          ]
+        },
+        "settlementAccount": {
+          "type": "string",
+          "description": "Optional person, group, or settlement account name for Contri or settlement transactions.",
+          "minLength": 1,
+          "maxLength": 40
+        },
         "paymentMethod": {
           "type": "string",
-          "description": "Payment method used for the transaction.",
-          "enum": ["Cash", "Online"]
+          "description": "Payment method used for the transaction (Contri when paid by someone else).",
+          "enum": ["Cash", "Online", "Contri"]
         },
         "onlineAccount": {
           "type": "string",
           "description": "Optional online account label when paymentMethod is Online.",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "transferFromMethod": {
+          "type": "string",
+          "description": "Source wallet method for account_transfer entries.",
+          "enum": ["Cash", "Online"]
+        },
+        "transferFromAccount": {
+          "type": "string",
+          "description": "Optional source online bank account for account_transfer entries when transferFromMethod is Online.",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "transferToMethod": {
+          "type": "string",
+          "description": "Destination wallet method for account_transfer entries.",
+          "enum": ["Cash", "Online"]
+        },
+        "transferToAccount": {
+          "type": "string",
+          "description": "Optional destination online bank account for account_transfer entries when transferToMethod is Online.",
           "minLength": 1,
           "maxLength": 30
         },
@@ -111,39 +171,9 @@
         },
         "category": {
           "type": "string",
-          "description": "Expense or income category.",
-          "enum": [
-            "Food",
-            "Groceries",
-            "Housing & Rent",
-            "Hostel",
-            "Utilities & Bills",
-            "Shopping",
-            "Books & Stationery",
-            "Books",
-            "Education & Learning",
-            "Travel & Transport",
-            "Personal Care",
-            "Entertainment",
-            "Essentials / Basics",
-            "Medical",
-            "Subscriptions",
-            "Business & Operations",
-            "Tax & Insurance",
-            "Investing",
-            "Others",
-            "Salary",
-            "Business Revenue",
-            "Freelance & Consulting",
-            "Pocket Money",
-            "Allowance",
-            "Scholarship",
-            "Part-time Income",
-            "Rental & Dividends",
-            "Family Contribution",
-            "Refunds",
-            "Other Income"
-          ]
+          "description": "Built-in or user-customized expense or income category.",
+          "minLength": 1,
+          "maxLength": 40
         },
         "customCategory": {
           "type": "string",
@@ -151,9 +181,26 @@
           "minLength": 1,
           "maxLength": 40
         },
+        "vendor": {
+          "type": "string",
+          "description": "Optional short vendor, merchant, or sub-tag name (e.g. Zomato, Swiggy, Ramesh Kirana).",
+          "minLength": 1,
+          "maxLength": 40
+        },
         "amount": {
           "type": "number",
           "description": "Transaction amount in Indian Rupees (INR)."
+        },
+        "cutOffsetAmount": {
+          "type": "number",
+          "description": "Optional cut/offset portion subtracted from overview & analytics totals while preserving real wallet balances."
+        },
+        "cutGroupId": {
+          "type": "string",
+          "description": "Optional identifier linking cut/offset expense and income transactions together.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
         "createdAt": {
           "type": "string",
@@ -180,7 +227,7 @@
     },
     "MonthlyBudget": {
       "title": "MonthlyBudget",
-      "description": "Optional monthly spending budget and alert threshold configured by the user for a specific month.",
+      "description": "Optional monthly spending budget and alert threshold configured by the user for a specific month and optional ledger profile.",
       "type": "object",
       "properties": {
         "userId": {
@@ -196,6 +243,11 @@
           "minLength": 7,
           "maxLength": 7,
           "pattern": "^\\d{4}-(0[1-9]|1[0-2])$"
+        },
+        "ledgerProfile": {
+          "type": "string",
+          "description": "Ledger profile to which this monthly budget applies.",
+          "enum": ["student", "professional", "household", "business"]
         },
         "amount": {
           "type": "number",
@@ -217,6 +269,261 @@
         }
       },
       "required": ["userId", "monthKey", "amount", "createdAt", "updatedAt"]
+    },
+    "RecurringTransaction": {
+      "title": "RecurringTransaction",
+      "description": "Scheduled weekly or monthly recurring bill or income rule that auto-posts into a specific ledger profile.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ledgerProfile": {
+          "type": "string",
+          "description": "Isolated ledger profile for scheduled transactions.",
+          "enum": ["student", "professional", "household", "business"]
+        },
+        "title": {
+          "type": "string",
+          "description": "Short descriptive title for the recurring bill or income.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "type": {
+          "type": "string",
+          "description": "Transaction direction: expense or income.",
+          "enum": ["expense", "income"]
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment method used when auto-posting.",
+          "enum": ["Cash", "Online"]
+        },
+        "onlineAccount": {
+          "type": "string",
+          "description": "Optional online account label when paymentMethod is Online.",
+          "minLength": 1,
+          "maxLength": 30
+        },
+        "category": {
+          "type": "string",
+          "description": "Built-in or custom expense or income category.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "customCategory": {
+          "type": "string",
+          "description": "Optional custom label when Others or Other Income is selected.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "vendor": {
+          "type": "string",
+          "description": "Optional short vendor, merchant, or sub-tag name applied when auto-posting.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "amount": {
+          "type": "number",
+          "description": "Scheduled transaction amount in Indian Rupees (INR)."
+        },
+        "frequency": {
+          "type": "string",
+          "description": "Recurrence interval.",
+          "enum": ["weekly", "monthly"]
+        },
+        "dayOfMonth": {
+          "type": "number",
+          "description": "Day of month (1-31) when frequency is monthly."
+        },
+        "dayOfWeek": {
+          "type": "number",
+          "description": "Day of week (0=Sunday through 6=Saturday) when frequency is weekly."
+        },
+        "startDate": {
+          "type": "string",
+          "description": "Schedule start date in ISO YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$"
+        },
+        "nextRunDate": {
+          "type": "string",
+          "description": "Next scheduled posting date in ISO YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$"
+        },
+        "lastRunDate": {
+          "type": "string",
+          "description": "Most recent date auto-posted in ISO YYYY-MM-DD format.",
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^\\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\\d|3[01])$"
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the recurring schedule is active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when schedule was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when schedule was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "ledgerProfile",
+        "title",
+        "type",
+        "paymentMethod",
+        "category",
+        "amount",
+        "frequency",
+        "startDate",
+        "nextRunDate",
+        "active",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CategoryRule": {
+      "title": "CategoryRule",
+      "description": "Persistent rule mapping a UPI ID, payee handle, or online account name to a ledger profile, transaction type, and category.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "matchValue": {
+          "type": "string",
+          "description": "Display UPI ID, account name, or narration keyword to match.",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "matchNormalized": {
+          "type": "string",
+          "description": "Lowercase trimmed matchValue used for case-insensitive matching.",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "ledgerProfile": {
+          "type": "string",
+          "description": "Ledger profile assigned when this rule matches.",
+          "enum": ["student", "professional", "household", "business"]
+        },
+        "type": {
+          "type": "string",
+          "description": "Transaction direction: expense or income.",
+          "enum": ["expense", "income"]
+        },
+        "category": {
+          "type": "string",
+          "description": "Built-in or custom expense or income category assigned by this rule.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "customCategory": {
+          "type": "string",
+          "description": "Optional custom label when Others or Other Income is selected.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "vendor": {
+          "type": "string",
+          "description": "Optional short vendor or sub-tag applied automatically when this rule matches.",
+          "minLength": 1,
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when rule was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when rule was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "matchValue",
+        "matchNormalized",
+        "ledgerProfile",
+        "type",
+        "category",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CategoryConfig": {
+      "title": "CategoryConfig",
+      "description": "Per-ledger-profile category customizations (hidden built-in categories and user-created custom categories).",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ledgerProfile": {
+          "type": "string",
+          "description": "Ledger profile to which this category customization applies.",
+          "enum": ["student", "professional", "household", "business"]
+        },
+        "hiddenExpenseCategories": {
+          "type": "array",
+          "description": "Built-in expense categories hidden by the user for this ledger profile."
+        },
+        "hiddenIncomeCategories": {
+          "type": "array",
+          "description": "Built-in income categories hidden by the user for this ledger profile."
+        },
+        "customExpenseCategories": {
+          "type": "array",
+          "description": "Custom expense categories added by the user for this ledger profile."
+        },
+        "customIncomeCategories": {
+          "type": "array",
+          "description": "Custom income categories added by the user for this ledger profile."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when config was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when config was last updated."
+        }
+      },
+      "required": [
+        "userId",
+        "ledgerProfile",
+        "hiddenExpenseCategories",
+        "hiddenIncomeCategories",
+        "customExpenseCategories",
+        "customIncomeCategories",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -226,11 +533,23 @@
     },
     "/users/{userId}/expenses/{expenseId}": {
       "schema": { "$ref": "#/entities/Expense" },
-      "description": "User-owned financial transactions (expenses and income) scoped under their user document."
+      "description": "User-owned financial transactions (expenses, income, Contri, and settlements) scoped by ledgerProfile."
     },
     "/users/{userId}/budgets/{budgetId}": {
       "schema": { "$ref": "#/entities/MonthlyBudget" },
-      "description": "User-owned monthly budget documents keyed by YYYY-MM."
+      "description": "User-owned monthly budget documents keyed by YYYY-MM or YYYY-MM__profile."
+    },
+    "/users/{userId}/recurringTransactions/{recurringId}": {
+      "schema": { "$ref": "#/entities/RecurringTransaction" },
+      "description": "User-owned weekly or monthly recurring bill/income schedules."
+    },
+    "/users/{userId}/categoryRules/{ruleId}": {
+      "schema": { "$ref": "#/entities/CategoryRule" },
+      "description": "User-owned permanent UPI ID and online account auto-tagging rules."
+    },
+    "/users/{userId}/categoryConfigs/{profileId}": {
+      "schema": { "$ref": "#/entities/CategoryConfig" },
+      "description": "User-owned category customization settings per ledger profile."
     }
   }
 }

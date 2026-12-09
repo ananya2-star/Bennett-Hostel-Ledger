@@ -1,45 +1,84 @@
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
+  CheckCircle2,
   FileSpreadsheet,
+  Tag,
   Upload,
   X,
 } from 'lucide-react';
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react';
 import { useTheme } from '../context/ThemeContext';
-import { parseBankStatementCsv, type ParsedCsvRow } from '../lib/csvUtils';
+import { extractSuggestedMatchToken } from '../lib/categoryRules';
+import {
+  applyCategoryRulesToRows,
+  parseBankStatementCsv,
+  type ParsedCsvRow,
+} from '../lib/csvUtils';
 import {
   DATE_REGEX,
+  findPotentialDuplicateTransactions,
   formatINR,
+  getDefaultCategoryForConfig,
+  getEffectiveCategories,
   MAX_CUSTOM_CATEGORY_LENGTH,
   MAX_ONLINE_ACCOUNT_LENGTH,
+  MAX_RULE_MATCH_LENGTH,
+  MAX_VENDOR_LENGTH,
+  MIN_RULE_MATCH_LENGTH,
   sanitizeAmount,
   sanitizeCustomCategory,
   sanitizeOnlineAccount,
+  sanitizeVendor,
 } from '../lib/formatters';
-import type { TransactionInput } from '../services/expenseService';
+import type {
+  CategoryRuleInput,
+  TransactionInput,
+} from '../services/expenseService';
 import {
-  CATEGORY_META,
-  EXPENSE_CATEGORIES,
-  INCOME_CATEGORIES,
+  getCategoryMeta,
+  LEDGER_PROFILES,
+  LEDGER_PROFILE_META,
   PAYMENT_METHODS,
+  type CategoryConfigRecord,
+  type CategoryRuleRecord,
+  type ExpenseRecord,
+  type LedgerProfile,
   type PaymentMethod,
   type TransactionCategory,
   type TransactionType,
 } from '../types/expense';
 
 interface CsvImportModalProps {
+  ledgerProfile: LedgerProfile;
   onlineAccounts?: string[];
+  categoryConfigs?: Partial<Record<LedgerProfile, CategoryConfigRecord>>;
+  categoryRules?: CategoryRuleRecord[];
+  existingTransactions?: ExpenseRecord[];
+  onSaveCategoryRule?: (input: CategoryRuleInput) => Promise<void>;
   onImport: (inputs: TransactionInput[]) => Promise<number>;
   onClose: () => void;
 }
 
 export function CsvImportModal({
+  ledgerProfile,
   onlineAccounts = [],
+  categoryConfigs = {},
+  categoryRules = [],
+  existingTransactions = [],
+  onSaveCategoryRule,
   onImport,
   onClose,
 }: CsvImportModalProps) {
   const { theme } = useTheme();
+  const profileMeta = LEDGER_PROFILE_META[ledgerProfile];
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [fileName, setFileName] = useState<string | null>(null);
@@ -48,17 +87,35 @@ export function CsvImportModal({
   const [parseError, setParseError] = useState<string | null>(null);
   const [importing, setImporting] = useState<boolean>(false);
   const [bulkAccount, setBulkAccount] = useState<string>(onlineAccounts[0] ?? '');
+  const [ruleRowId, setRuleRowId] = useState<string | null>(null);
+  const [ruleMatchDraft, setRuleMatchDraft] = useState<string>('');
+  const [ruleSaving, setRuleSaving] = useState<boolean>(false);
+  const [ruleNotice, setRuleNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (categoryRules.length === 0) return;
+    setRows((prev) =>
+      prev.length > 0 ? applyCategoryRulesToRows(prev, categoryRules) : prev,
+    );
+  }, [categoryRules]);
 
   const handleFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setParseError(null);
+    setRuleRowId(null);
+    setRuleNotice(null);
     setFileName(file.name);
 
     try {
       const text = await file.text();
-      const result = parseBankStatementCsv(text);
+      const result = parseBankStatementCsv(
+        text,
+        ledgerProfile,
+        categoryRules,
+        categoryConfigs,
+      );
       setRows(result.rows);
       setSkippedRows(result.skippedRows);
     } catch (err) {
@@ -78,15 +135,51 @@ export function CsvImportModal({
     );
   };
 
+  const handleRowProfileChange = (
+    rowId: string,
+    nextProfile: LedgerProfile,
+  ) => {
+    setRows((prev) =>
+      prev.map((row) => {
+        if (row.rowId !== rowId || row.ledgerProfile === nextProfile) return row;
+        const allowed = getEffectiveCategories(
+          nextProfile,
+          row.type,
+          categoryConfigs[nextProfile],
+        );
+        const nextCategory = allowed.includes(row.category)
+          ? row.category
+          : getDefaultCategoryForConfig(
+              nextProfile,
+              row.type,
+              categoryConfigs[nextProfile],
+            );
+        return {
+          ...row,
+          ledgerProfile: nextProfile,
+          category: nextCategory,
+        };
+      }),
+    );
+  };
+
   const handleRowTypeChange = (rowId: string, nextType: TransactionType) => {
     setRows((prev) =>
       prev.map((row) => {
         if (row.rowId !== rowId || row.type === nextType) return row;
+        const nextCategory = getDefaultCategoryForConfig(
+          row.ledgerProfile,
+          nextType,
+          categoryConfigs[row.ledgerProfile],
+        );
         return {
           ...row,
           type: nextType,
-          category: nextType === 'expense' ? 'Others' : 'Other Income',
-          customCategory: row.narration.slice(0, MAX_CUSTOM_CATEGORY_LENGTH),
+          category: nextCategory,
+          customCategory:
+            nextCategory === 'Others' || nextCategory === 'Other Income'
+              ? row.narration.slice(0, MAX_CUSTOM_CATEGORY_LENGTH)
+              : '',
         };
       }),
     );
@@ -94,13 +187,83 @@ export function CsvImportModal({
 
   const handleApplyBulkAccount = () => {
     const cleaned = bulkAccount.trim().slice(0, MAX_ONLINE_ACCOUNT_LENGTH);
-    setRows((prev) =>
-      prev.map((row) =>
+    setRows((prev) => {
+      const updated = prev.map((row) =>
         row.selected && row.paymentMethod === 'Online'
           ? { ...row, onlineAccount: cleaned || undefined }
           : row,
-      ),
+      );
+      return applyCategoryRulesToRows(updated, categoryRules);
+    });
+  };
+
+  const openInlineRuleForm = (row: ParsedCsvRow) => {
+    setParseError(null);
+    setRuleRowId(row.rowId);
+    setRuleMatchDraft(
+      extractSuggestedMatchToken(row.narration, row.onlineAccount),
     );
+  };
+
+  const handleSaveInlineRule = async (row: ParsedCsvRow) => {
+    if (!onSaveCategoryRule) return;
+    const cleaned = ruleMatchDraft.trim().slice(0, MAX_RULE_MATCH_LENGTH);
+    if (cleaned.length < MIN_RULE_MATCH_LENGTH) {
+      setParseError(
+        `Enter at least ${MIN_RULE_MATCH_LENGTH} characters for the UPI ID or account tag.`,
+      );
+      return;
+    }
+
+    setRuleSaving(true);
+    setParseError(null);
+    try {
+      const ruleInput: CategoryRuleInput = {
+        matchValue: cleaned,
+        ledgerProfile: row.ledgerProfile,
+        type: row.type,
+        category: row.category,
+        customCategory: sanitizeCustomCategory(row.category, row.customCategory),
+        vendor: sanitizeVendor(row.vendor),
+      };
+      await onSaveCategoryRule(ruleInput);
+
+      // Immediately apply this saved rule to matching rows in preview
+      const needle = cleaned.toLowerCase();
+      setRows((prev) =>
+        prev.map((candidate) => {
+          if (candidate.type !== row.type) return candidate;
+          const haystack = [
+            candidate.narration,
+            candidate.onlineAccount ?? '',
+            candidate.vendor,
+            candidate.customCategory,
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!haystack.includes(needle)) return candidate;
+          return {
+            ...candidate,
+            ledgerProfile: row.ledgerProfile,
+            category: row.category,
+            vendor: ruleInput.vendor ?? candidate.vendor,
+            customCategory: ruleInput.customCategory ?? candidate.customCategory,
+            matchedRuleMatch: cleaned,
+          };
+        }),
+      );
+
+      setRuleRowId(null);
+      setRuleNotice(
+        `All-time tag saved: "${cleaned}" → ${row.category} (${LEDGER_PROFILE_META[row.ledgerProfile].label}).`,
+      );
+    } catch (err) {
+      setParseError(
+        err instanceof Error ? err.message : 'Unable to save auto-tag rule.',
+      );
+    } finally {
+      setRuleSaving(false);
+    }
   };
 
   const selectedRows = useMemo(
@@ -132,6 +295,31 @@ export function CsvImportModal({
     return { expenses, income, invalidCount };
   }, [selectedRows]);
 
+  const duplicateRowIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (existingTransactions.length === 0) return ids;
+    for (const row of rows) {
+      if (!DATE_REGEX.test(row.date) || !Number.isFinite(row.amount) || row.amount <= 0) {
+        continue;
+      }
+      const dupes = findPotentialDuplicateTransactions(existingTransactions, {
+        date: row.date,
+        type: row.type,
+        amount: row.amount,
+        ledgerProfile: row.ledgerProfile,
+      });
+      if (dupes.length > 0) {
+        ids.add(row.rowId);
+      }
+    }
+    return ids;
+  }, [rows, existingTransactions]);
+
+  const selectedDuplicatesCount = useMemo(
+    () => selectedRows.filter((r) => duplicateRowIds.has(r.rowId)).length,
+    [selectedRows, duplicateRowIds],
+  );
+
   const allSelected = rows.length > 0 && selectedRows.length === rows.length;
 
   const toggleAll = () => {
@@ -153,12 +341,14 @@ export function CsvImportModal({
     }
 
     const inputs: TransactionInput[] = selectedRows.map((row) => ({
+      ledgerProfile: row.ledgerProfile,
       type: row.type,
       paymentMethod: row.paymentMethod,
       onlineAccount: sanitizeOnlineAccount(row.paymentMethod, row.onlineAccount),
       date: row.date,
       category: row.category,
       customCategory: sanitizeCustomCategory(row.category, row.customCategory),
+      vendor: sanitizeVendor(row.vendor),
       amount: sanitizeAmount(row.amount) ?? row.amount,
     }));
 
@@ -197,7 +387,7 @@ export function CsvImportModal({
                 Import Bank Statement CSV
               </h3>
               <p className="text-xs text-[#525B56] dark:text-[#9CA8A0]">
-                Upload a bank statement .csv file, review categories or online accounts, and save to your ledger.
+                Defaults to {profileMeta.label} ledger (adjustable per row). Review categories or online accounts before saving.
               </p>
             </div>
           </div>
@@ -222,7 +412,7 @@ export function CsvImportModal({
                 {fileName ? `Loaded: ${fileName}` : 'Choose a bank statement (.csv)'}
               </p>
               <p className="mt-0.5 text-xs text-[#525B56] dark:text-[#9CA8A0]">
-                Supports Date, Narration/Particulars, Withdrawal/Debit &amp; Deposit/Credit, or Amount columns.
+                Supports Date, Narration/Particulars, Debit/Dr (Income) &amp; Credit/Cr (Expense), or Amount columns.
               </p>
             </div>
 
@@ -252,6 +442,27 @@ export function CsvImportModal({
             >
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{parseError}</span>
+            </div>
+          )}
+
+          {ruleNotice && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center justify-between gap-2 rounded-xl border-2 border-[#1E6B4B] bg-[#E7F7EE] dark:bg-[#192D23] px-3.5 py-2 text-xs font-semibold text-[#1E6B4B] dark:text-[#B7E4C7]"
+            >
+              <span className="flex items-center gap-2">
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{ruleNotice}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setRuleNotice(null)}
+                aria-label="Dismiss rule saved message"
+                className="rounded-lg p-1 hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
             </div>
           )}
 
@@ -333,23 +544,49 @@ export function CsvImportModal({
                 </div>
               )}
 
+              {selectedDuplicatesCount > 0 && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2 rounded-2xl border-2 border-[#D9822B] bg-[#FFF3D6] dark:bg-[#2F2414] px-3.5 py-2.5 text-xs font-semibold text-[#7A4B16] dark:text-[#F4CA8C]"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {selectedDuplicatesCount} selected row
+                    {selectedDuplicatesCount === 1 ? ' looks' : 's look'} like a transaction already saved on the same date &amp; amount. Please check or uncheck duplicates before importing.
+                  </span>
+                </div>
+              )}
+
               {/* Editable Preview List */}
               <div className="space-y-2.5">
                 {rows.map((row) => {
-                  const categories =
-                    row.type === 'expense'
-                      ? EXPENSE_CATEGORIES
-                      : INCOME_CATEGORIES;
+                  const effective = getEffectiveCategories(
+                    row.ledgerProfile,
+                    row.type,
+                    categoryConfigs[row.ledgerProfile],
+                  );
+                  const categories: string[] = [];
+                  const seenCats = new Set<string>();
+                  for (const c of [...effective, row.category]) {
+                    const lower = c.toLowerCase();
+                    if (c && !seenCats.has(lower)) {
+                      seenCats.add(lower);
+                      categories.push(c);
+                    }
+                  }
                   const supportsCustom =
                     row.category === 'Others' || row.category === 'Other Income';
+                  const isPossibleDupe = duplicateRowIds.has(row.rowId);
 
                   return (
                     <div
                       key={row.rowId}
                       className={`rounded-2xl border-2 p-3 transition-colors ${
-                        row.selected
-                          ? 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#161B19]'
-                          : 'border-[#EDE7DB] dark:border-[#242D29] bg-[#FFFBF2]/50 dark:bg-[#161B19]/40 opacity-60'
+                        isPossibleDupe && row.selected
+                          ? 'border-[#D9822B] bg-[#FFF8EB] dark:bg-[#241E14]'
+                          : row.selected
+                            ? 'border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFBF2] dark:bg-[#161B19]'
+                            : 'border-[#EDE7DB] dark:border-[#242D29] bg-[#FFFBF2]/50 dark:bg-[#161B19]/40 opacity-60'
                       }`}
                     >
                       <div className="flex items-start gap-2.5">
@@ -364,16 +601,50 @@ export function CsvImportModal({
                         />
 
                         <div className="min-w-0 flex-1 space-y-2.5">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <p
-                              className="text-xs font-semibold text-[#232925] dark:text-[#EDEBE4] break-words"
-                              title={row.narration}
-                            >
-                              {row.narration}
-                            </p>
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <p
+                                className="text-xs font-semibold text-[#232925] dark:text-[#EDEBE4] break-words"
+                                title={row.narration}
+                              >
+                                {row.narration}
+                              </p>
+                              <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                                {row.matchedRuleMatch && (
+                                  <p className="text-[11px] font-semibold text-[#1E6B4B] dark:text-[#74C69D]">
+                                    Auto-tagged from {row.matchedRuleMatch}
+                                  </p>
+                                )}
+                                {isPossibleDupe && (
+                                  <span className="inline-flex items-center gap-1 rounded-md border border-[#D9822B] bg-[#FFF3D6] dark:bg-[#3A2B16] px-1.5 py-0.5 text-[10px] font-bold text-[#8A4F13] dark:text-[#F4CA8C]">
+                                    <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                    Possible duplicate
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            {onSaveCategoryRule && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  ruleRowId === row.rowId
+                                    ? setRuleRowId(null)
+                                    : openInlineRuleForm(row)
+                                }
+                                className="inline-flex min-h-[28px] shrink-0 items-center gap-1 rounded-lg border border-[#232925]/40 dark:border-[#3A4640] bg-[#EAF2FF] dark:bg-[#1E2E3E] px-2.5 py-0.5 text-[11px] font-bold text-[#2C5E8A] dark:text-[#98C5EB] hover:opacity-90 whitespace-nowrap"
+                              >
+                                <Tag className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>
+                                  {ruleRowId === row.rowId
+                                    ? 'Close'
+                                    : 'Always tag'}
+                                </span>
+                              </button>
+                            )}
                           </div>
 
-                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2">
                             <input
                               type="date"
                               value={row.date}
@@ -384,6 +655,24 @@ export function CsvImportModal({
                               style={{ colorScheme: theme }}
                               className="min-h-[38px] rounded-lg border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-2.5 py-1 text-xs font-medium text-[#232925] dark:text-[#EDEBE4] tabular-nums"
                             />
+
+                            <select
+                              value={row.ledgerProfile}
+                              onChange={(e) =>
+                                handleRowProfileChange(
+                                  row.rowId,
+                                  e.target.value as LedgerProfile,
+                                )
+                              }
+                              aria-label="Ledger mode"
+                              className="min-h-[38px] rounded-lg border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-2.5 py-1 text-xs font-medium text-[#232925] dark:text-[#EDEBE4]"
+                            >
+                              {LEDGER_PROFILES.map((pid) => (
+                                <option key={pid} value={pid}>
+                                  {LEDGER_PROFILE_META[pid].label}
+                                </option>
+                              ))}
+                            </select>
 
                             <select
                               value={row.type}
@@ -435,7 +724,7 @@ export function CsvImportModal({
                             >
                               {categories.map((cat) => (
                                 <option key={cat} value={cat}>
-                                  {CATEGORY_META[cat].label}
+                                  {getCategoryMeta(cat).label}
                                 </option>
                               ))}
                             </select>
@@ -462,40 +751,87 @@ export function CsvImportModal({
                             </div>
                           </div>
 
-                          {(row.paymentMethod === 'Online' || supportsCustom) && (
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              {row.paymentMethod === 'Online' && (
-                                <input
-                                  type="text"
-                                  list="csv-online-accounts-list"
-                                  maxLength={MAX_ONLINE_ACCOUNT_LENGTH}
-                                  value={row.onlineAccount ?? ''}
-                                  onChange={(e) =>
-                                    updateRow(row.rowId, {
-                                      onlineAccount: e.target.value,
-                                    })
-                                  }
-                                  placeholder="Online account (optional, e.g. HDFC UPI)"
-                                  aria-label="Online account"
-                                  className="w-full min-h-[36px] rounded-lg border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-2.5 py-1 text-xs text-[#232925] dark:text-[#EDEBE4]"
-                                />
-                              )}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                            <input
+                              type="text"
+                              maxLength={MAX_VENDOR_LENGTH}
+                              value={row.vendor}
+                              onChange={(e) =>
+                                updateRow(row.rowId, {
+                                  vendor: e.target.value,
+                                })
+                              }
+                              placeholder="Vendor / Where spent (e.g. Zomato)"
+                              aria-label="Vendor or merchant"
+                              className="w-full min-h-[36px] rounded-lg border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-2.5 py-1 text-xs text-[#232925] dark:text-[#EDEBE4]"
+                            />
 
-                              {supportsCustom && (
+                            {row.paymentMethod === 'Online' && (
+                              <input
+                                type="text"
+                                list="csv-online-accounts-list"
+                                maxLength={MAX_ONLINE_ACCOUNT_LENGTH}
+                                value={row.onlineAccount ?? ''}
+                                onChange={(e) =>
+                                  updateRow(row.rowId, {
+                                    onlineAccount: e.target.value,
+                                  })
+                                }
+                                placeholder="Online account (optional, e.g. HDFC UPI)"
+                                aria-label="Online account"
+                                className="w-full min-h-[36px] rounded-lg border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-2.5 py-1 text-xs text-[#232925] dark:text-[#EDEBE4]"
+                              />
+                            )}
+
+                            {supportsCustom && (
+                              <input
+                                type="text"
+                                maxLength={MAX_CUSTOM_CATEGORY_LENGTH}
+                                value={row.customCategory}
+                                onChange={(e) =>
+                                  updateRow(row.rowId, {
+                                    customCategory: e.target.value,
+                                  })
+                                }
+                                placeholder="Optional custom label (max 40 chars)"
+                                aria-label="Custom category label"
+                                className="w-full min-h-[36px] rounded-lg border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-2.5 py-1 text-xs text-[#232925] dark:text-[#EDEBE4]"
+                              />
+                            )}
+                          </div>
+
+                          {ruleRowId === row.rowId && onSaveCategoryRule && (
+                            <div className="rounded-xl border-2 border-dashed border-[#2C5E8A]/40 dark:border-[#76B0E0]/40 bg-[#EAF2FF]/50 dark:bg-[#1A2530] p-2.5 space-y-2">
+                              <p className="text-[11px] font-bold text-[#232925] dark:text-[#EDEBE4]">
+                                Always tag matching UPI ID or account as{' '}
+                                <span className="text-[#1E6B4B] dark:text-[#8EE0B4]">
+                                  {row.category}
+                                </span>{' '}
+                                ({LEDGER_PROFILE_META[row.ledgerProfile].label}):
+                              </p>
+                              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                                 <input
                                   type="text"
-                                  maxLength={MAX_CUSTOM_CATEGORY_LENGTH}
-                                  value={row.customCategory}
+                                  maxLength={MAX_RULE_MATCH_LENGTH}
+                                  value={ruleMatchDraft}
                                   onChange={(e) =>
-                                    updateRow(row.rowId, {
-                                      customCategory: e.target.value,
-                                    })
+                                    setRuleMatchDraft(e.target.value)
                                   }
-                                  placeholder="Optional custom label (max 40 chars)"
-                                  aria-label="Custom category label"
-                                  className="w-full min-h-[36px] rounded-lg border-2 border-[#DFD7C8] dark:border-[#2F3A35] bg-[#FFFDF9] dark:bg-[#1C2220] px-2.5 py-1 text-xs text-[#232925] dark:text-[#EDEBE4]"
+                                  placeholder="e.g. zomato@okaxis or HDFC UPI"
+                                  aria-label="UPI ID or account pattern to remember"
+                                  className="flex-1 min-h-[36px] rounded-lg border-2 border-[#232925] dark:border-[#3A4640] bg-[#FFFDF9] dark:bg-[#141917] px-2.5 py-1 text-xs font-medium text-[#232925] dark:text-[#EDEBE4] focus:outline-none"
                                 />
-                              )}
+                                <button
+                                  type="button"
+                                  disabled={ruleSaving}
+                                  onClick={() =>
+                                    void handleSaveInlineRule(row)
+                                  }
+                                  className="cartoon-btn min-h-[36px] rounded-lg bg-[#1E6B4B] hover:bg-[#165239] disabled:opacity-50 px-3 py-1 text-xs font-bold text-[#FFFDF9] whitespace-nowrap"
+                                >
+                                  {ruleSaving ? 'Saving...' : 'Save All-Time Tag'}
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>
